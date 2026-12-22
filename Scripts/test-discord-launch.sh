@@ -56,7 +56,7 @@ if [[ -n "$SOURCE_DISCORD_APP" && -d "$SOURCE_DISCORD_APP" ]]; then
 else
     echo "Downloading official Discord macOS DMG for launch smoke test..."
     curl --fail --location --retry 3 --retry-delay 2 --silent --show-error \
-        "https://discord.com/api/download?platform=osx&format=dmg" \
+        "https://discord.com/api/download?platform=osx" \
         --output "$DMG"
     hdiutil attach "$DMG" -nobrowse -quiet -mountpoint "$MOUNT"
     MOUNTED=1
