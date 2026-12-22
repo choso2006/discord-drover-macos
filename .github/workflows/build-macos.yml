@@ -2,6 +2,16 @@ name: Build & Release macOS
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
   pull_request:
     branches:
       - main
@@ -17,7 +27,7 @@ permissions:
 jobs:
   build-macos:
     name: Build, Test & Package (Universal macOS)
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

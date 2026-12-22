@@ -137,7 +137,7 @@ bash Scripts/drover-cli.sh --help
 
 ### CI releases
 
-`.github/workflows/build-macos.yml` runs on `macos-15`, builds a universal (`arm64` + `x86_64`) app, runs both `test-shim.sh` and `test-discord-launch.sh`, packages `.dmg`, `.zip`, and `SHA256SUMS.txt`, and publishes a GitHub Release automatically on `v*` tags.
+`.github/workflows/build-macos.yml` runs on macOS 15 (`macos-15-intel` by default, with `macos-15` and `macos-26` selectable via manual dispatch), builds a universal (`arm64` + `x86_64`) app, runs both `test-shim.sh` and `test-discord-launch.sh`, packages `.dmg`, `.zip`, and `SHA256SUMS.txt`, and publishes a GitHub Release automatically on `v*` tags.
 
 ## Credits
 
