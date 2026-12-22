@@ -1,0 +1,774 @@
+import CryptoKit
+import Foundation
+
+struct CommandOutput: Sendable {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+
+    var combinedOutput: String {
+        let out = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let err = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !err.isEmpty && !out.isEmpty {
+            return "\(err)\n\(out)"
+        }
+        return !err.isEmpty ? err : out
+    }
+}
+
+/// Thread-safe data box for concurrent pipe reads without Swift 6 concurrency warnings.
+private final class LockedDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+
+    func set(_ data: Data) {
+        lock.lock()
+        storage = data
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        let copy = storage
+        lock.unlock()
+        return copy
+    }
+}
+
+enum SigningManager {
+    static let localCertificateName = "Discord Drover Local Signing"
+    static let markerSchemaVersion = "drover-mac-v2"
+
+    static var currentMacOSVersion: OperatingSystemVersion {
+        ProcessInfo.processInfo.operatingSystemVersion
+    }
+
+    static var currentMacOSVersionString: String {
+        let v = currentMacOSVersion
+        if v.patchVersion > 0 {
+            return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+        }
+        return "\(v.majorVersion).\(v.minorVersion)"
+    }
+
+    /// macOS 26+ (Tahoe / macOS 27+) refuses to launch or crashes the Electron renderer on ad-hoc signed Discord copies.
+    static func requiresCertificateByDefault(for version: OperatingSystemVersion = currentMacOSVersion) -> Bool {
+        version.majorVersion >= 26
+    }
+
+    // MARK: - Subprocess Execution (Deadlock-Free Pipe Draining)
+
+    @discardableResult
+    static func runTool(
+        _ executablePath: String,
+        _ arguments: [String],
+        environment: [String: String]? = nil,
+        allowFailure: Bool = false
+    ) throws -> CommandOutput {
+        let process = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        if let environment {
+            process.environment = environment
+        }
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        try process.run()
+
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() so large outputs never deadlock on 64KB pipe buffers.
+        let stdoutBox = LockedDataBox()
+        let stderrBox = LockedDataBox()
+        let group = DispatchGroup()
+        let readQueue = DispatchQueue.global(qos: .userInitiated)
+
+        let outHandle = stdoutPipe.fileHandleForReading
+        let errHandle = stderrPipe.fileHandleForReading
+
+        group.enter()
+        readQueue.async {
+            let data = (try? outHandle.readToEnd()) ?? Data()
+            stdoutBox.set(data)
+            try? outHandle.close()
+            group.leave()
+        }
+
+        group.enter()
+        readQueue.async {
+            let data = (try? errHandle.readToEnd()) ?? Data()
+            stderrBox.set(data)
+            try? errHandle.close()
+            group.leave()
+        }
+
+        group.wait()
+        process.waitUntilExit()
+
+        let stdoutString = String(data: stdoutBox.get(), encoding: .utf8) ?? ""
+        let stderrString = String(data: stderrBox.get(), encoding: .utf8) ?? ""
+        let result = CommandOutput(
+            exitCode: process.terminationStatus,
+            stdout: stdoutString,
+            stderr: stderrString
+        )
+
+        if !allowFailure && result.exitCode != 0 {
+            let detail = result.combinedOutput.isEmpty
+                ? "\(URL(fileURLWithPath: executablePath).lastPathComponent) exited with status \(result.exitCode)."
+                : result.combinedOutput
+            throw DroverError.message(detail)
+        }
+
+        return result
+    }
+
+    // MARK: - Identity Discovery & Cascade
+
+    static func discoverIdentities() -> [SigningIdentity] {
+        guard let output = try? runTool(
+            "/usr/bin/security",
+            ["find-identity", "-v", "-p", "codesigning"],
+            allowFailure: true
+        ) else {
+            return []
+        }
+        return parseIdentities(from: output.stdout)
+    }
+
+    static func parseIdentities(from securityOutput: String) -> [SigningIdentity] {
+        var seenHashes = Set<String>()
+        var found: [SigningIdentity] = []
+
+        for rawLine in securityOutput.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let upperLine = line.uppercased()
+            // Skip invalid, untrusted, expired, or revoked identities.
+            if upperLine.contains("CSSMERR") || upperLine.contains("REVOKED") {
+                continue
+            }
+
+            guard let firstQuote = line.firstIndex(of: "\""),
+                  let lastQuote = line.lastIndex(of: "\""),
+                  firstQuote < lastQuote else {
+                continue
+            }
+
+            // Valid lines from `security find-identity -v -p codesigning` have nothing trailing after the closing quote.
+            let trailing = line[line.index(after: lastQuote)...].trimmingCharacters(in: .whitespaces)
+            if !trailing.isEmpty {
+                continue
+            }
+
+            let prefix = line[..<firstQuote]
+            guard let hashToken = prefix
+                .split(whereSeparator: \.isWhitespace)
+                .last(where: { token in
+                    token.count == 40 && token.allSatisfy(\.isHexDigit)
+                }) else {
+                continue
+            }
+
+            let hash = String(hashToken).uppercased()
+            guard seenHashes.insert(hash).inserted else { continue }
+
+            let name = String(line[line.index(after: firstQuote)..<lastQuote])
+            let kind = classifyIdentity(name: name)
+            found.append(SigningIdentity(hash: hash, name: name, kind: kind))
+        }
+
+        return found.sorted { lhs, rhs in
+            if lhs.kind != rhs.kind {
+                return lhs.kind < rhs.kind
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    static func classifyIdentity(name: String) -> SigningIdentityKind {
+        if name.hasPrefix("Apple Development:") {
+            return .appleDevelopment
+        }
+        if name.hasPrefix("Developer ID Application:") {
+            return .developerID
+        }
+        if name.hasPrefix("Apple Distribution:") {
+            return .appleDistribution
+        }
+        if name == localCertificateName {
+            return .localSelfSigned
+        }
+        return .otherCertificate
+    }
+
+    static func resolveIdentity(
+        preference: SigningPreference,
+        availableIdentities: [SigningIdentity]? = nil,
+        macOSVersion: OperatingSystemVersion = currentMacOSVersion
+    ) throws -> SigningResolution {
+        let identities = availableIdentities ?? discoverIdentities()
+        let needsCert = requiresCertificateByDefault(for: macOSVersion)
+
+        switch preference {
+        case .adHoc:
+            let warning = needsCert
+                ? "Ad-hoc signing is selected on macOS \(macOSVersion.majorVersion). If Discord fails to open or crashes, create a Local Signing Certificate or switch Signing to Automatic."
+                : nil
+            return SigningResolution(identity: .adHoc, isFallbackAdHoc: false, warning: warning)
+
+        case .specific(let hash):
+            let targetHash = hash.uppercased()
+            if let match = identities.first(where: { $0.hash == targetHash }) {
+                return SigningResolution(identity: match, isFallbackAdHoc: false, warning: nil)
+            }
+            throw DroverError.message(
+                "The selected code-signing certificate is no longer available in your Keychain. " +
+                "Open Advanced & Troubleshooting and set Code Signing back to Automatic."
+            )
+
+        case .automatic:
+            let preferredKinds: [SigningIdentityKind] = [
+                .appleDevelopment,
+                .developerID,
+                .appleDistribution,
+                .localSelfSigned
+            ]
+            for kind in preferredKinds {
+                if let match = identities.first(where: { $0.kind == kind }) {
+                    return SigningResolution(identity: match, isFallbackAdHoc: false, warning: nil)
+                }
+            }
+
+            if !needsCert {
+                return SigningResolution(
+                    identity: .adHoc,
+                    isFallbackAdHoc: true,
+                    warning: "Using ad-hoc signing on macOS \(macOSVersion.majorVersion). Creating a Local Signing Certificate keeps microphone permission remembered across updates."
+                )
+            }
+
+            throw DroverError.signingCertificateRequired(
+                "macOS \(macOSVersion.majorVersion) requires a code-signing certificate to open a managed copy of Discord (ad-hoc copies are blocked or crash). " +
+                "Click \"Create Local Certificate\" for an instant 1-click setup (no Xcode needed), or install a free Apple Development certificate via Xcode if your macOS build requires an Apple-issued certificate."
+            )
+        }
+    }
+
+    // MARK: - 1-Click Local Self-Signed Certificate Creation (macOS LibreSSL Compatible)
+
+    static func loginKeychainPath() -> String {
+        if let output = try? runTool("/usr/bin/security", ["login-keychain"], allowFailure: true),
+           output.exitCode == 0 {
+            let trimmed = output.stdout
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) {
+                return trimmed
+            }
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let modernPath = home.appendingPathComponent("Library/Keychains/login.keychain-db").path
+        if FileManager.default.fileExists(atPath: modernPath) {
+            return modernPath
+        }
+        return home.appendingPathComponent("Library/Keychains/login.keychain").path
+    }
+
+    /// Generates a self-signed code-signing certificate using macOS system `/usr/bin/openssl` (LibreSSL-safe config file,
+    /// no `-addext` and no `-legacy`), imports it into the user's login keychain, and requests user trust for Code Signing.
+    /// If an existing untrusted `"Discord Drover Local Signing"` identity already exists in the login keychain (for example
+    /// after canceling a previous trust prompt), it exports and trusts that existing certificate instead of minting duplicates.
+    static func createLocalSigningCertificate() throws -> SigningIdentity {
+        if let existing = discoverIdentities().first(where: { $0.kind == .localSelfSigned }) {
+            return existing
+        }
+
+        let fileManager = FileManager.default
+        let tempDir = fileManager.temporaryDirectory
+            .appendingPathComponent("discord-drover-cert-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(
+            at: tempDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer {
+            try? fileManager.removeItem(at: tempDir)
+        }
+
+        let keychainPath = loginKeychainPath()
+        let certURL = tempDir.appendingPathComponent("local.crt")
+
+        // Reuse an existing untrusted local identity instead of creating duplicate cert/key pairs on retry.
+        if let existingPEM = exportReusableUntrustedLocalCertificatePEM(in: keychainPath) {
+            try existingPEM.write(to: certURL, atomically: true, encoding: .utf8)
+            return try trustLocalCertificate(certURL: certURL, keychainPath: keychainPath)
+        }
+
+        let configURL = tempDir.appendingPathComponent("codesign.cnf")
+        let keyURL = tempDir.appendingPathComponent("local.key")
+        let p12URL = tempDir.appendingPathComponent("local.p12")
+
+        // Use an OpenSSL config file rather than `-addext` because macOS ships LibreSSL.
+        let openSSLConfig = """
+        [req]
+        distinguished_name = req_distinguished_name
+        x509_extensions = v3_codesign
+        prompt = no
+
+        [req_distinguished_name]
+        CN = \(localCertificateName)
+        O = Discord Drover
+
+        [v3_codesign]
+        basicConstraints = critical, CA:FALSE
+        keyUsage = critical, digitalSignature
+        extendedKeyUsage = critical, codeSigning
+        subjectKeyIdentifier = hash
+        """
+        try openSSLConfig.write(to: configURL, atomically: true, encoding: .utf8)
+
+        _ = try runTool("/usr/bin/openssl", [
+            "req",
+            "-x509",
+            "-newkey", "rsa:2048",
+            "-nodes",
+            "-sha256",
+            "-days", "3650",
+            "-keyout", keyURL.path,
+            "-out", certURL.path,
+            "-config", configURL.path,
+            "-extensions", "v3_codesign"
+        ])
+
+        let passphrase = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+
+        // Explicit 3DES/SHA1 PBE works with both macOS system LibreSSL and OpenSSL 3 without `-legacy`.
+        _ = try runTool("/usr/bin/openssl", [
+            "pkcs12",
+            "-export",
+            "-in", certURL.path,
+            "-inkey", keyURL.path,
+            "-out", p12URL.path,
+            "-name", localCertificateName,
+            "-certpbe", "PBE-SHA1-3DES",
+            "-keypbe", "PBE-SHA1-3DES",
+            "-macalg", "sha1",
+            "-passout", "pass:\(passphrase)"
+        ])
+
+        _ = try runTool("/usr/bin/security", [
+            "import", p12URL.path,
+            "-k", keychainPath,
+            "-P", passphrase,
+            "-T", "/usr/bin/codesign",
+            "-T", "/usr/bin/security"
+        ])
+
+        return try trustLocalCertificate(certURL: certURL, keychainPath: keychainPath)
+    }
+
+    private static func exportReusableUntrustedLocalCertificatePEM(in keychainPath: String) -> String? {
+        guard let output = try? runTool(
+            "/usr/bin/security",
+            ["find-identity", "-p", "codesigning", keychainPath],
+            allowFailure: true
+        ), output.exitCode == 0 else {
+            return nil
+        }
+
+        let quotedName = "\"\(localCertificateName)\""
+        let hasReusableIdentity = output.stdout
+            .split(whereSeparator: \.isNewline)
+            .contains { rawLine in
+                let line = String(rawLine)
+                guard line.contains(quotedName) else { return false }
+                let upper = line.uppercased()
+                // Reuse untrusted identities, but do not reuse expired or revoked ones.
+                return !upper.contains("EXPIRED") && !upper.contains("REVOKED")
+            }
+
+        guard hasReusableIdentity else { return nil }
+
+        guard let exported = try? runTool(
+            "/usr/bin/security",
+            ["find-certificate", "-c", localCertificateName, "-p", keychainPath],
+            allowFailure: true
+        ), exported.exitCode == 0 else {
+            return nil
+        }
+
+        let pem = exported.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard pem.contains("-----BEGIN CERTIFICATE-----"),
+              pem.contains("-----END CERTIFICATE-----") else {
+            return nil
+        }
+        return pem + "\n"
+    }
+
+    private static func trustLocalCertificate(certURL: URL, keychainPath: String) throws -> SigningIdentity {
+        // Trust for Code Signing in the user trust domain (prompts macOS Touch ID / password, no sudo required).
+        let trustPrimary = try runTool(
+            "/usr/bin/security",
+            ["add-trusted-cert", "-r", "trustRoot", "-p", "codeSign", "-k", keychainPath, certURL.path],
+            allowFailure: true
+        )
+
+        if trustPrimary.exitCode == 0 {
+            if let valid = discoverIdentities().first(where: { $0.kind == .localSelfSigned }) {
+                return valid
+            }
+            // Some macOS builds exit 0 for `trustRoot` yet still require `trustAsRoot` for CA:FALSE leaf certs.
+            let trustLeaf = try runTool(
+                "/usr/bin/security",
+                ["add-trusted-cert", "-r", "trustAsRoot", "-p", "codeSign", "-k", keychainPath, certURL.path],
+                allowFailure: true
+            )
+            if trustLeaf.exitCode != 0 && isUserCanceledOutput(trustLeaf.combinedOutput) {
+                throw DroverError.message(
+                    "Trust confirmation was canceled. Click \"Create Local Certificate\" again and confirm with Touch ID or your Mac password, " +
+                    "or set \"\(localCertificateName)\" to \"Always Trust\" for Code Signing in Keychain Access."
+                )
+            }
+            if let valid = discoverIdentities().first(where: { $0.kind == .localSelfSigned }) {
+                return valid
+            }
+        } else {
+            if isUserCanceledOutput(trustPrimary.combinedOutput) {
+                throw DroverError.message(
+                    "Trust confirmation was canceled. Click \"Create Local Certificate\" again and confirm with Touch ID or your Mac password, " +
+                    "or set \"\(localCertificateName)\" to \"Always Trust\" for Code Signing in Keychain Access."
+                )
+            }
+
+            // Retry with trustAsRoot in case this macOS version requires it for CA:FALSE leaf certs.
+            let trustFallback = try runTool(
+                "/usr/bin/security",
+                ["add-trusted-cert", "-r", "trustAsRoot", "-p", "codeSign", "-k", keychainPath, certURL.path],
+                allowFailure: true
+            )
+            if trustFallback.exitCode != 0 {
+                if isUserCanceledOutput(trustFallback.combinedOutput) {
+                    throw DroverError.message(
+                        "Trust confirmation was canceled. Click \"Create Local Certificate\" again and confirm with Touch ID or your Mac password, " +
+                        "or set \"\(localCertificateName)\" to \"Always Trust\" for Code Signing in Keychain Access."
+                    )
+                }
+                throw DroverError.message(
+                    "The certificate \"\(localCertificateName)\" is in your login Keychain, but macOS did not finish trusting it: \(trustFallback.combinedOutput)\n\n" +
+                    "Open Keychain Access -> login -> My Certificates, double-click \"\(localCertificateName)\", expand Trust, set Code Signing to \"Always Trust\", and try again."
+                )
+            }
+            if let valid = discoverIdentities().first(where: { $0.kind == .localSelfSigned }) {
+                return valid
+            }
+        }
+
+        throw DroverError.message(
+            "\"\(localCertificateName)\" is in your Keychain, but is not yet marked as a valid code-signing identity. " +
+            "Open Keychain Access -> login -> My Certificates -> \"\(localCertificateName)\" -> Trust -> set Code Signing to \"Always Trust\"."
+        )
+    }
+
+    private static func isUserCanceledOutput(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("cancel") || lower.contains("user interaction")
+    }
+
+    // MARK: - Inside-Out Signing (Never `--deep`)
+
+    private static let fullEntitlementsPlist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>com.apple.security.cs.allow-jit</key>
+        <true/>
+        <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+        <true/>
+        <key>com.apple.security.cs.disable-library-validation</key>
+        <true/>
+        <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+        <true/>
+        <key>com.apple.security.device.audio-input</key>
+        <true/>
+        <key>com.apple.security.device.camera</key>
+        <true/>
+        <key>com.apple.security.network.client</key>
+        <true/>
+        <key>com.apple.security.network.server</key>
+        <true/>
+    </dict>
+    </plist>
+    """
+
+    private static let gpuEntitlementsPlist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+        <true/>
+        <key>com.apple.security.cs.disable-library-validation</key>
+        <true/>
+        <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+        <true/>
+        <key>com.apple.security.device.audio-input</key>
+        <true/>
+        <key>com.apple.security.device.camera</key>
+        <true/>
+        <key>com.apple.security.network.client</key>
+        <true/>
+        <key>com.apple.security.network.server</key>
+        <true/>
+    </dict>
+    </plist>
+    """
+
+    static func signShim(_ shimURL: URL, identity: SigningIdentity) throws {
+        try codesign(
+            target: shimURL,
+            identity: identity,
+            entitlementsURL: nil,
+            useHardenedRuntime: false
+        )
+    }
+
+    static func resignApplicationInsideOut(
+        _ application: URL,
+        identity: SigningIdentity,
+        entitlementsDirectory: URL,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) throws {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: entitlementsDirectory, withIntermediateDirectories: true)
+
+        let fullEntitlementsURL = entitlementsDirectory.appendingPathComponent("drover-full.plist")
+        let gpuEntitlementsURL = entitlementsDirectory.appendingPathComponent("drover-gpu.plist")
+        try fullEntitlementsPlist.write(to: fullEntitlementsURL, atomically: true, encoding: .utf8)
+        try gpuEntitlementsPlist.write(to: gpuEntitlementsURL, atomically: true, encoding: .utf8)
+
+        let contentsURL = application.appendingPathComponent("Contents", isDirectory: true)
+        let frameworksURL = contentsURL.appendingPathComponent("Frameworks", isDirectory: true)
+        let resolvedFrameworksPrefix = frameworksURL.resolvingSymlinksInPath().path + "/"
+
+        let libraryExtensions: Set<String> = ["dylib", "so", "node"]
+        var libraries: [URL] = []
+        var nestedFrameworkExecutables: [URL] = []
+        var nestedBundles: [(url: URL, isApp: Bool)] = []
+        var seenResolvedPaths = Set<String>()
+
+        let resourceKeys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
+        if let walker = fileManager.enumerator(at: contentsURL, includingPropertiesForKeys: Array(resourceKeys)) {
+            for case let url as URL in walker {
+                guard let values = try? url.resourceValues(forKeys: resourceKeys),
+                      values.isSymbolicLink != true else {
+                    continue
+                }
+
+                let resolved = url.resolvingSymlinksInPath().path
+                let ext = url.pathExtension.lowercased()
+
+                if values.isDirectory == true {
+                    if ext == "framework" {
+                        if seenResolvedPaths.insert(resolved).inserted {
+                            nestedBundles.append((url: url, isApp: false))
+                        }
+                    } else if ext == "app" {
+                        if seenResolvedPaths.insert(resolved).inserted {
+                            nestedBundles.append((url: url, isApp: true))
+                        }
+                    }
+                    continue
+                }
+
+                guard values.isRegularFile == true else { continue }
+
+                if libraryExtensions.contains(ext) {
+                    if seenResolvedPaths.insert(resolved).inserted {
+                        libraries.append(url)
+                    }
+                    continue
+                }
+
+                // Detect standalone Mach-O helper executables inside Frameworks (e.g. chrome_crashpad_handler, ShipIt).
+                if resolved.hasPrefix(resolvedFrameworksPrefix),
+                   !resolved.contains(".app/Contents/MacOS/"),
+                   fileManager.isExecutableFile(atPath: url.path),
+                   !isMainFrameworkBinary(url),
+                   isMachOFile(url) {
+                    if seenResolvedPaths.insert(resolved).inserted {
+                        nestedFrameworkExecutables.append(url)
+                    }
+                }
+            }
+        }
+
+        let deepestFirst: (URL, URL) -> Bool = { lhs, rhs in
+            let lDepth = lhs.pathComponents.count
+            let rDepth = rhs.pathComponents.count
+            if lDepth != rDepth {
+                return lDepth > rDepth
+            }
+            if lhs.path.count != rhs.path.count {
+                return lhs.path.count > rhs.path.count
+            }
+            return lhs.path < rhs.path
+        }
+
+        libraries.sort(by: deepestFirst)
+        nestedFrameworkExecutables.sort(by: deepestFirst)
+        nestedBundles.sort { lhs, rhs in
+            let lDepth = lhs.url.pathComponents.count
+            let rDepth = rhs.url.pathComponents.count
+            if lDepth != rDepth {
+                return lDepth > rDepth
+            }
+            // At equal depth (e.g. direct children of Contents/Frameworks), sign .framework before .app.
+            if lhs.isApp != rhs.isApp {
+                return !lhs.isApp
+            }
+            if lhs.url.path.count != rhs.url.path.count {
+                return lhs.url.path.count > rhs.url.path.count
+            }
+            return lhs.url.path < rhs.url.path
+        }
+
+        progress?("Signing native libraries (\(libraries.count))...")
+        for lib in libraries {
+            try codesign(target: lib, identity: identity, entitlementsURL: nil, useHardenedRuntime: false)
+        }
+
+        for helperBinary in nestedFrameworkExecutables {
+            try codesign(target: helperBinary, identity: identity, entitlementsURL: nil, useHardenedRuntime: true)
+        }
+
+        progress?("Signing frameworks and helper apps (\(nestedBundles.count))...")
+        for bundle in nestedBundles {
+            if bundle.isApp {
+                let helperName = bundle.url.lastPathComponent.lowercased()
+                let entitlements = helperName.contains("(gpu)") ? gpuEntitlementsURL : fullEntitlementsURL
+                try codesign(target: bundle.url, identity: identity, entitlementsURL: entitlements, useHardenedRuntime: true)
+            } else {
+                // Sign Electron Framework.framework and sibling frameworks with the exact same identity so Team IDs match.
+                try codesign(target: bundle.url, identity: identity, entitlementsURL: nil, useHardenedRuntime: true)
+            }
+        }
+
+        progress?("Signing main Discord bundle...")
+        try codesign(target: application, identity: identity, entitlementsURL: fullEntitlementsURL, useHardenedRuntime: true)
+    }
+
+    private static func codesign(
+        target: URL,
+        identity: SigningIdentity,
+        entitlementsURL: URL?,
+        useHardenedRuntime: Bool
+    ) throws {
+        var arguments = ["--force", "--sign", identity.hash, "--timestamp=none"]
+        if useHardenedRuntime && !identity.isAdHoc {
+            arguments += ["--options", "runtime"]
+        }
+        if let entitlementsURL {
+            arguments += ["--entitlements", entitlementsURL.path]
+        }
+        arguments.append(target.path)
+
+        do {
+            _ = try runTool("/usr/bin/codesign", arguments)
+        } catch DroverError.message(let detail) {
+            throw DroverError.message("Could not code-sign \(target.lastPathComponent): \(detail)")
+        }
+    }
+
+    static func clearQuarantine(from url: URL) {
+        _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", url.path], allowFailure: true)
+    }
+
+    static func copyBundleUsingDitto(from source: URL, to destination: URL) throws {
+        _ = try runTool("/usr/bin/ditto", [source.path, destination.path])
+    }
+
+    // MARK: - Rebuild Marker & Hashing
+
+    static func sha256Hex(of fileURL: URL) throws -> String {
+        let data = try Data(contentsOf: fileURL)
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func readInfoPlist(of bundleURL: URL) -> [String: Any]? {
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+        return plist
+    }
+
+    static func rebuildMarker(
+        for sourceApplication: URL,
+        identity: SigningIdentity,
+        bundledShim: URL
+    ) throws -> String {
+        let info = readInfoPlist(of: sourceApplication)
+        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = info?["CFBundleVersion"] as? String ?? "unknown"
+        let executableName = info?["CFBundleExecutable"] as? String ?? "Discord"
+        let executableURL = sourceApplication
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent(executableName)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: executableURL.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let shimHash = try sha256Hex(of: bundledShim)
+
+        return [
+            markerSchemaVersion,
+            sourceApplication.standardizedFileURL.path,
+            shortVersion,
+            build,
+            String(format: "%.3f", mtime),
+            identity.hash,
+            shimHash
+        ].joined(separator: "|")
+    }
+
+    // MARK: - Mach-O Inspection Helpers
+
+    private static func isMainFrameworkBinary(_ fileURL: URL) -> Bool {
+        let components = fileURL.pathComponents
+        let fileName = fileURL.lastPathComponent
+        guard let fwIndex = components.lastIndex(where: { $0.hasSuffix(".framework") }) else {
+            return false
+        }
+        let frameworkBaseName = String(components[fwIndex].dropLast(".framework".count))
+        return fileName == frameworkBaseName
+    }
+
+    private static func isMachOFile(_ fileURL: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4), header.count == 4 else {
+            return false
+        }
+        let magic =
+            (UInt32(header[0]) << 24) |
+            (UInt32(header[1]) << 16) |
+            (UInt32(header[2]) << 8) |
+            UInt32(header[3])
+        // Mach-O 32/64 & Fat universal headers (both endiannesses).
+        switch magic {
+        case 0xFEEDFACE, 0xCEFAEDFE,
+             0xFEEDFACF, 0xCFFAEDFE,
+             0xCAFEBABE, 0xBEBAFECA,
+             0xCAFEBABF, 0xBFBAFECA:
+            return true
+        default:
+            return false
+        }
+    }
+}
