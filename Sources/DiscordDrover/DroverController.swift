@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 enum StatusKind: Equatable, Sendable {
     case neutral
@@ -90,6 +91,7 @@ final class DroverController: ObservableObject {
 
     private enum DefaultsKey {
         static let selectedAppPath = "drover.selectedAppPath"
+        static let customDiscordAppPaths = "customDiscordAppPaths"
         static let packetEnabled = "drover.packetEnabled"
         static let debugLogging = "drover.debugLogging"
         static let disableGPU = "drover.disableGPU"
@@ -145,37 +147,122 @@ final class DroverController: ObservableObject {
     // MARK: - Discovery & Status Refresh
 
     func refreshApplications() {
-        let homeApps = FileManager.default.homeDirectoryForCurrentUser
+        let fileManager = FileManager.default
+        let homeApps = fileManager.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications", isDirectory: true)
         let roots: [(URL, Bool)] = [
             (URL(fileURLWithPath: "/Applications", isDirectory: true), false),
             (homeApps, true)
         ]
-        let candidates = ["Discord.app", "Discord Canary.app", "Discord PTB.app"]
+        let knownOfficialNames = [
+            "Discord.app",
+            "Discord Canary.app",
+            "Discord PTB.app",
+            "Discord Development.app",
+            "Discord Phoenix.app"
+        ]
+        let knownThirdPartyBundleIDs: Set<String> = [
+            "dev.vencord.vesktop",
+            "org.equicord.equibop",
+            "app.legcord.legcord"
+        ]
+        let selfAppPath = Bundle.main.bundleURL.standardizedFileURL.path
+        let selfBundleID = (Bundle.main.bundleIdentifier ?? "com.discorddrover.macos").lowercased()
 
         var found: [DiscordApplication] = []
         var seenPaths = Set<String>()
 
+        func makeApplication(at url: URL, isUserRoot: Bool, isCustom: Bool) -> DiscordApplication? {
+            let standardized = url.standardizedFileURL.path
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: standardized, isDirectory: &isDir),
+                  isDir.boolValue,
+                  standardized != selfAppPath,
+                  seenPaths.insert(standardized).inserted else {
+                return nil
+            }
+            let info = SigningManager.readInfoPlist(of: url)
+            let bundleID = info?["CFBundleIdentifier"] as? String
+            if let lowerID = bundleID?.lowercased(),
+               lowerID == selfBundleID || lowerID.hasPrefix("com.discorddrover.") {
+                return nil
+            }
+            let version = info?["CFBundleShortVersionString"] as? String
+            let displayName = url.lastPathComponent.lowercased().hasSuffix(".app")
+                ? String(url.lastPathComponent.dropLast(4))
+                : url.lastPathComponent
+            let engine = DiscordClientEngine.detect(in: url)
+            return DiscordApplication(
+                name: displayName,
+                path: standardized,
+                bundleIdentifier: bundleID,
+                version: version,
+                engine: engine,
+                isInUserApplications: isUserRoot,
+                isCustom: isCustom
+            )
+        }
+
+        // 1. Official Discord bundles in canonical order.
         for (root, isUserRoot) in roots {
-            for bundleName in candidates {
+            for bundleName in knownOfficialNames {
                 let url = root.appendingPathComponent(bundleName, isDirectory: true)
-                let standardized = url.standardizedFileURL.path
-                guard FileManager.default.fileExists(atPath: standardized),
-                      seenPaths.insert(standardized).inserted else {
+                if let app = makeApplication(at: url, isUserRoot: isUserRoot, isCustom: false) {
+                    found.append(app)
+                }
+            }
+        }
+
+        // 2. Depth-1 scan of /Applications and ~/Applications for other Discord / Phoenix / third-party clients.
+        var extraDiscovered: [DiscordApplication] = []
+        for (root, isUserRoot) in roots {
+            guard let children = try? fileManager.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for url in children where url.pathExtension.lowercased() == "app" {
+                let fileNameLower = url.lastPathComponent.lowercased()
+                if fileNameLower == "discord drover.app" {
                     continue
                 }
                 let info = SigningManager.readInfoPlist(of: url)
-                let version = info?["CFBundleShortVersionString"] as? String
-                let bundleID = info?["CFBundleIdentifier"] as? String
-                let app = DiscordApplication(
-                    name: bundleName.replacingOccurrences(of: ".app", with: ""),
-                    path: standardized,
-                    bundleIdentifier: bundleID,
-                    version: version,
-                    isInUserApplications: isUserRoot
-                )
+                let bundleIDLower = (info?["CFBundleIdentifier"] as? String)?.lowercased() ?? ""
+                let matchesBundleID =
+                    bundleIDLower.hasPrefix("com.hnc.discord") ||
+                    bundleIDLower.hasPrefix("com.discord.") ||
+                    knownThirdPartyBundleIDs.contains(bundleIDLower)
+                let matchesName = fileNameLower.hasPrefix("discord")
+
+                guard matchesBundleID || matchesName else { continue }
+                if let app = makeApplication(at: url, isUserRoot: isUserRoot, isCustom: false) {
+                    extraDiscovered.append(app)
+                }
+            }
+        }
+        extraDiscovered.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        found.append(contentsOf: extraDiscovered)
+
+        // 3. User-added custom .app bundles persisted in UserDefaults.
+        let savedCustomPaths = defaults.stringArray(forKey: DefaultsKey.customDiscordAppPaths) ?? []
+        var validCustomPaths: [String] = []
+        for customPath in savedCustomPaths {
+            let url = URL(fileURLWithPath: customPath, isDirectory: true)
+            let standardized = url.standardizedFileURL.path
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: standardized, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            validCustomPaths.append(standardized)
+            let isUserRoot = standardized.hasPrefix(homeApps.standardizedFileURL.path + "/")
+            if let app = makeApplication(at: url, isUserRoot: isUserRoot, isCustom: true) {
                 found.append(app)
             }
+        }
+        if validCustomPaths != savedCustomPaths {
+            defaults.set(validCustomPaths, forKey: DefaultsKey.customDiscordAppPaths)
         }
 
         applications = found
@@ -183,6 +270,67 @@ final class DroverController: ObservableObject {
             selectedApplicationPath = applications.first?.path ?? ""
         }
         refreshAuxiliaryStatus()
+    }
+
+    func chooseCustomApplication() {
+        guard !busy else { return }
+
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Discord Application"
+        panel.message = "Select any Discord, Phoenix, Canary, PTB, Development, Vesktop, Equibop, or Legcord .app bundle."
+        panel.prompt = "Choose App"
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let standardized = url.standardizedFileURL.path
+        let selfAppPath = Bundle.main.bundleURL.standardizedFileURL.path
+        guard standardized != selfAppPath else {
+            setStatus("Select a Discord client application, not Discord Drover itself.", kind: .error)
+            return
+        }
+
+        guard let info = SigningManager.readInfoPlist(of: url),
+              let executableName = info["CFBundleExecutable"] as? String,
+              !executableName.isEmpty else {
+            setStatus("The selected bundle is missing Contents/Info.plist or CFBundleExecutable.", kind: .error)
+            return
+        }
+
+        let bundleIDLower = (info["CFBundleIdentifier"] as? String)?.lowercased() ?? ""
+        if bundleIDLower == "com.discorddrover.macos" || bundleIDLower.hasPrefix("com.discorddrover.") {
+            setStatus("Select a Discord client application, not Discord Drover itself.", kind: .error)
+            return
+        }
+
+        let alreadyAutoDiscovered = applications.contains(where: { $0.path == standardized && !$0.isCustom })
+        if !alreadyAutoDiscovered {
+            var customPaths = defaults.stringArray(forKey: DefaultsKey.customDiscordAppPaths) ?? []
+            if !customPaths.contains(standardized) {
+                customPaths.append(standardized)
+                defaults.set(customPaths, forKey: DefaultsKey.customDiscordAppPaths)
+            }
+        }
+
+        refreshApplications()
+        selectedApplicationPath = standardized
+        if let app = selectedApplication {
+            setStatus("Selected \(app.name) (\(app.engine.displayName)).", kind: .success)
+        }
+    }
+
+    func removeSelectedCustomApplication() {
+        guard !busy, let app = selectedApplication, app.isCustom else { return }
+        var customPaths = defaults.stringArray(forKey: DefaultsKey.customDiscordAppPaths) ?? []
+        customPaths.removeAll { URL(fileURLWithPath: $0).standardizedFileURL.path == app.path }
+        defaults.set(customPaths, forKey: DefaultsKey.customDiscordAppPaths)
+        refreshApplications()
+        setStatus("Removed \(app.name) from the custom app list.", kind: .neutral)
     }
 
     func refreshSigningIdentities() {
@@ -225,7 +373,7 @@ final class DroverController: ObservableObject {
 
     func refreshAuxiliaryStatus() {
         if let app = selectedApplication {
-            canRevealManagedCopy = DroverRuntime.hasManagedCopy(for: app.url)
+            canRevealManagedCopy = DroverRuntime.hasManagedCopy(for: app)
             hasSeparateProfile = DroverRuntime.hasUserDataDirectory(for: app)
         } else {
             canRevealManagedCopy = false
@@ -437,7 +585,7 @@ final class DroverController: ObservableObject {
 
     func showManagedCopyInFinder() {
         guard let app = selectedApplication,
-              let managedURL = DroverRuntime.managedApplicationURL(for: app.url) else {
+              let managedURL = DroverRuntime.managedApplicationURL(for: app) else {
             setStatus("No prepared Discord copy exists yet. Click Launch Discord first.", kind: .error)
             return
         }
@@ -471,7 +619,7 @@ final class DroverController: ObservableObject {
 
         let selectedSummary: String
         if let app = selectedApplication {
-            selectedSummary = "\(app.name) (\(app.version ?? "unknown")) at \(app.path)"
+            selectedSummary = "\(app.name) (\(app.version ?? "unknown"), \(app.engine.displayName), profile=\(app.profileKey)) at \(app.path)"
         } else {
             selectedSummary = "None detected"
         }
@@ -554,7 +702,13 @@ final class DroverController: ObservableObject {
     private func matchingRunningApplications(for application: DiscordApplication) -> [NSRunningApplication] {
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let sourcePath = application.url.standardizedFileURL.path
-        let managedPath = DroverRuntime.expectedManagedApplicationURL(for: application.url).standardizedFileURL.path
+        let managedURL = DroverRuntime.expectedManagedApplicationURL(for: application)
+        let managedPath = managedURL.standardizedFileURL.path
+        let userDataURL = DroverRuntime.userDataDirectoryURL(for: application)
+
+        let sourceResolvedPrefix = application.url.resolvingSymlinksInPath().path + "/"
+        let managedResolvedPrefix = managedURL.resolvingSymlinksInPath().path + "/"
+        let userDataResolvedPrefix = userDataURL.resolvingSymlinksInPath().path + "/"
 
         return NSWorkspace.shared.runningApplications.filter { running in
             guard running.processIdentifier != currentPID, !running.isTerminated else { return false }
@@ -563,8 +717,16 @@ final class DroverController: ObservableObject {
                runningBundleID == targetBundleID {
                 return true
             }
-            if let runningPath = running.bundleURL?.standardizedFileURL.path {
-                return runningPath == sourcePath || runningPath == managedPath
+            if let runningPath = running.bundleURL?.standardizedFileURL.path,
+               runningPath == sourcePath || runningPath == managedPath {
+                return true
+            }
+            if let exePath = running.executableURL?.resolvingSymlinksInPath().path {
+                if exePath.hasPrefix(sourceResolvedPrefix) ||
+                    exePath.hasPrefix(managedResolvedPrefix) ||
+                    exePath.hasPrefix(userDataResolvedPrefix) {
+                    return true
+                }
             }
             return false
         }
@@ -745,21 +907,21 @@ enum DroverRuntime {
         supportDirectory.appendingPathComponent("UserData", isDirectory: true)
     }
 
-    static func expectedManagedApplicationURL(for sourceApplication: URL) -> URL {
-        managedRootURL.appendingPathComponent(sourceApplication.lastPathComponent, isDirectory: true)
+    static func expectedManagedApplicationURL(for application: DiscordApplication) -> URL {
+        managedRootURL.appendingPathComponent(application.managedBundleName, isDirectory: true)
     }
 
-    static func managedApplicationURL(for sourceApplication: URL) -> URL? {
-        let managed = expectedManagedApplicationURL(for: sourceApplication)
+    static func managedApplicationURL(for application: DiscordApplication) -> URL? {
+        let managed = expectedManagedApplicationURL(for: application)
         return FileManager.default.fileExists(atPath: managed.path) ? managed : nil
     }
 
-    static func hasManagedCopy(for sourceApplication: URL) -> Bool {
-        managedApplicationURL(for: sourceApplication) != nil
+    static func hasManagedCopy(for application: DiscordApplication) -> Bool {
+        managedApplicationURL(for: application) != nil
     }
 
     static func userDataDirectoryURL(for application: DiscordApplication) -> URL {
-        userDataRootURL.appendingPathComponent(application.channelFolderName, isDirectory: true)
+        userDataRootURL.appendingPathComponent(application.profileKey, isDirectory: true)
     }
 
     static func hasUserDataDirectory(for application: DiscordApplication) -> Bool {
@@ -824,10 +986,14 @@ enum DroverRuntime {
         SigningManager.clearQuarantine(from: installedShim)
         try SigningManager.signShim(installedShim, identity: resolution.identity)
 
-        // 5. Prepare or reuse Managed/<AppName>.app based on full rebuild marker
+        // 5. Ensure entitlements plists exist on disk (also passed to shim for runtime Phoenix child re-signing)
+        let entitlementsDir = supportDirectory.appendingPathComponent("Entitlements", isDirectory: true)
+        let entitlements = try SigningManager.ensureEntitlementsFiles(in: entitlementsDir)
+
+        // 6. Prepare or reuse Managed/<AppName>.app based on full rebuild marker
         try fileManager.createDirectory(at: managedRootURL, withIntermediateDirectories: true)
-        let managedApp = expectedManagedApplicationURL(for: application.url)
-        let markerURL = managedRootURL.appendingPathComponent(application.url.lastPathComponent + ".drover-marker")
+        let managedApp = expectedManagedApplicationURL(for: application)
+        let markerURL = managedRootURL.appendingPathComponent(application.managedBundleName + ".drover-marker")
         let expectedMarker = try SigningManager.rebuildMarker(
             for: application.url,
             identity: resolution.identity,
@@ -856,7 +1022,6 @@ enum DroverRuntime {
             try SigningManager.copyBundleUsingDitto(from: application.url, to: managedApp)
             SigningManager.clearQuarantine(from: managedApp)
 
-            let entitlementsDir = supportDirectory.appendingPathComponent("Entitlements", isDirectory: true)
             try SigningManager.resignApplicationInsideOut(
                 managedApp,
                 identity: resolution.identity,
@@ -869,7 +1034,7 @@ enum DroverRuntime {
 
         SigningManager.clearQuarantine(from: managedApp)
 
-        // 6. Locate managed executable
+        // 7. Locate managed executable
         guard let executableName = SigningManager.readInfoPlist(of: managedApp)?["CFBundleExecutable"] as? String else {
             throw DroverError.message("The selected \(application.name) bundle does not declare CFBundleExecutable.")
         }
@@ -880,15 +1045,24 @@ enum DroverRuntime {
             throw DroverError.message("The \(application.name) executable is missing or cannot be run.")
         }
 
-        // 7. Create separate per-channel UserData directory (required for re-signed Discord on modern macOS)
+        // 8. Create separate per-version UserData directory and re-sign any downloaded Phoenix/media binaries inside it
         let userDataURL = userDataDirectoryURL(for: application)
         try fileManager.createDirectory(at: userDataURL, withIntermediateDirectories: true)
+        try SigningManager.resignDownloadedBinariesIfNeeded(
+            in: userDataURL,
+            identity: resolution.identity,
+            entitlementsURL: entitlements.full,
+            progress: progress
+        )
 
-        // 8. Build launch environment
+        // 9. Build launch environment (including propagation vars for Phoenix / child binaries)
         var environment = ProcessInfo.processInfo.environment
         environment["DYLD_INSERT_LIBRARIES"] = installedShim.path
         environment["DROVER_CONFIG_DIR"] = supportDirectory.path
         environment["DISCORD_USER_DATA_DIR"] = userDataURL.path
+        environment["DROVER_MANAGED_ROOT"] = managedApp.path
+        environment["DROVER_SIGNING_IDENTITY"] = resolution.identity.hash
+        environment["DROVER_ENTITLEMENTS_PATH"] = entitlements.full.path
 
         if !settings.packetEnabled {
             environment["DROVER_PACKET_PATH"] = "NONE"
@@ -916,25 +1090,31 @@ enum DroverRuntime {
             environment.removeValue(forKey: "HTTPS_PROXY")
         }
 
-        // 9. Build CLI arguments
-        var arguments = ["--user-data-dir=\(userDataURL.path)"]
-        if let chromeProxy = settings.chromeProxyArgument {
-            arguments.append("--proxy-server=\(chromeProxy)")
-        }
-        if settings.disableGPU {
-            arguments.append("--disable-gpu")
+        // 10. Build CLI arguments (Chromium flags only for Electron bundles; Phoenix/Native uses env + system proxy hooks)
+        var arguments: [String] = []
+        if application.engine == .electron {
+            arguments.append("--user-data-dir=\(userDataURL.path)")
+            if let chromeProxy = settings.chromeProxyArgument {
+                arguments.append("--proxy-server=\(chromeProxy)")
+            }
+            if settings.disableGPU {
+                arguments.append("--disable-gpu")
+            }
         }
 
-        // 10. Prepare launch log & start Discord
+        // 11. Prepare launch log & start Discord
         let timestamp = ISO8601DateFormatter().string(from: Date())
         let logHeader = """
         [Discord Drover] Launch at \(timestamp)
         [Discord Drover] App: \(application.name) (\(application.version ?? "unknown"))
+        [Discord Drover] Engine: \(application.engine.displayName)
+        [Discord Drover] Profile: \(application.profileKey)
         [Discord Drover] Mode: \(settings.redactedSummary)
         [Discord Drover] Signing: \(resolution.identity.shortDisplayName)
         [Discord Drover] UserData: \(userDataURL.path)
+        [Discord Drover] ManagedRoot: \(managedApp.path)
         [Discord Drover] Packet: \(settings.packetEnabled ? packetFileURL.path : "NONE")
-        [Discord Drover] Args: \(arguments.joined(separator: " "))
+        [Discord Drover] Args: \(arguments.isEmpty ? "(none)" : arguments.joined(separator: " "))
         ---
         """
         try (logHeader + "\n").write(to: launchLogURL, atomically: true, encoding: .utf8)

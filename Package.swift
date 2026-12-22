@@ -21,6 +21,11 @@ let package = Package(
             publicHeadersPath: "include",
             cSettings: [
                 .unsafeFlags(["-Wall", "-Wextra", "-Werror"])
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("CFNetwork"),
+                .linkedFramework("SystemConfiguration")
             ]
         )
     ],

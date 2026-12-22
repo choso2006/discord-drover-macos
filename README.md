@@ -4,7 +4,7 @@ A macOS port of [hdrover/discord-drover](https://github.com/hdrover/discord-drov
 
 If Discord voice chat gets stuck on "RTC Connecting" or spikes to 5,000 ms ping on your network (common in the UAE and other restricted regions), Discord Drover launches Discord with a small network shim that sends the UDP voice prelude (`drover-packet.bin`, `0x00`, `0x01`, 50 ms wait) before Discord's 74-byte IP Discovery packet. It also supports routing Discord through an HTTP or SOCKS5 proxy.
 
-Your stock `/Applications/Discord.app` is never modified. Discord Stable, Discord Canary, and Discord PTB are all supported.
+Your stock `/Applications/Discord.app` is never modified. All Discord builds are supported: Discord Stable, Canary, PTB, Development, **Discord Phoenix** (the native Rust client, including in-app "Switch to Phoenix" relaunches), third-party desktop clients (such as Vesktop, Equibop, and Legcord), and any custom `.app` bundle via **Choose App...**.
 
 ## Install
 
@@ -52,7 +52,9 @@ On Windows, Drover loads alongside Discord as `version.dll`. macOS does not allo
 ~/Library/Application Support/Discord Drover/Managed/
 ```
 
-It re-signs that private copy from the inside out (libraries, frameworks including `Electron Framework.framework`, helper apps with JIT/audio/camera entitlements, and the main bundle) and launches it with `DYLD_INSERT_LIBRARIES` pointing to `libdrover.dylib`. When stock Discord updates, Discord Drover detects the version change and refreshes the managed copy automatically on the next **Launch Discord**.
+It re-signs that private copy from the inside out across all of `Contents/` (native libraries, standalone Mach-O helpers, frameworks including `Electron Framework.framework`, helper apps with JIT/audio/camera entitlements, and the main bundle) and launches it with `DYLD_INSERT_LIBRARIES` pointing to `libdrover.dylib`. When stock Discord updates, Discord Drover detects the version change and refreshes the managed copy automatically on the next **Launch Discord**.
+
+For **Discord Phoenix** and Discord's Rust updater (`updater_client`), the shim also spoofs macOS system proxy APIs (`CFNetworkCopySystemProxySettings` and `SCDynamicStoreCopyProxies`) when HTTP or SOCKS5 mode is enabled, and hooks `posix_spawn`/`execve` to carry Drover's environment into child processes and re-sign freshly downloaded `UserData` binaries (such as `phoenix-*/Discord` or `discord_media`) automatically. Electron bundles receive Chromium proxy/profile flags, while Phoenix/native bundles rely on environment variables and the spoofed macOS proxy APIs.
 
 ### macOS 13-15 vs. macOS 26 / 27
 
@@ -123,8 +125,13 @@ xcrun stapler staple "build/Discord-Drover-macOS.dmg"
 If you prefer launching from Terminal without the GUI:
 
 ```bash
-# Direct mode
+# Direct mode (default: Discord Stable)
 bash Scripts/drover-cli.sh
+
+# Discord Phoenix or Development channels, or any custom .app bundle
+bash Scripts/drover-cli.sh --channel phoenix
+bash Scripts/drover-cli.sh --channel development
+bash Scripts/drover-cli.sh --app "/Applications/Vesktop.app"
 
 # HTTP proxy with auth and debug logs
 bash Scripts/drover-cli.sh --proxy http://user:pass@127.0.0.1:8080 --debug

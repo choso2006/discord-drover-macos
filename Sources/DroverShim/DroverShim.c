@@ -1,7 +1,7 @@
 /*
  * DroverShim.c - macOS C11 network interposition shim for Discord Drover
  *
- * Protocol parity with hdrover/discord-drover v0.10:
+ * Protocol parity with hdrover/discord-drover v0.10 + Discord Phoenix support:
  *   - drover.ini [drover] proxy = ... (Direct / HTTP / HTTPS->HTTP / SOCKS5,
  *     IPv6 [::1]:port, passwords containing ':' or '@', bare host:port)
  *   - UDP Voice IP Discovery prelude (74-byte 0x00 0x01 0x00 0x46 trigger on
@@ -9,11 +9,15 @@
  *     0x01 + 50ms nanosleep; separate per-fd state cleared on close)
  *   - HTTP CONNECT Proxy-Authorization: Basic injection after first CRLF
  *     (case-insensitive duplicate check, no User-Agent dependency, scattered
- *     sendmsg iovec support)
+ *     sendmsg/writev iovec support)
  *   - SOCKS5 proxy translation with optional RFC 1929 username/password auth,
- *     IPv4/IPv6/Domain CONNECT & replies, partial recv/recvmsg + MSG_PEEK +
- *     final-byte pinning, HTTP 200 / 502 synthetic replies, non-blocking poll
- *     with 10s monotonic deadline and EINTR/EAGAIN handling.
+ *     IPv4/IPv6/Domain CONNECT & replies, partial recv/recvfrom/recvmsg/read/readv
+ *     + MSG_PEEK + final-byte pinning, HTTP 200 / 502 synthetic replies,
+ *     non-blocking poll with 10s monotonic deadline and EINTR/EAGAIN handling
+ *   - macOS system proxy API spoofing (CFNetworkCopySystemProxySettings &
+ *     SCDynamicStoreCopyProxies) for Phoenix (Rust/GPUI) and updater_client
+ *   - Child process env propagation & on-the-fly UserData Mach-O re-signing
+ *     (posix_spawn, posix_spawnp, execve) for Phoenix relaunches & helpers.
  */
 
 #if defined(__APPLE__)
@@ -43,14 +47,22 @@
 #endif
 
 #if defined(__APPLE__) && !defined(DROVER_SHIM_TESTING)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CFNetwork/CFNetwork.h>
+#include <SystemConfiguration/SystemConfiguration.h>
+#include <crt_externs.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -892,6 +904,7 @@ typedef struct {
     uint32_t state;
 } drover_high_fd_t;
 
+static pthread_mutex_t g_resign_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_high_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint32_t g_high_fd_active = 0;
 static drover_high_fd_t *g_high_fds = NULL;
@@ -901,6 +914,24 @@ static uint16_t g_high_fd_gen = 0;
 
 static drover_proxy_config_t g_proxy;
 static char g_config_dir[PATH_MAX];
+static char g_config_dir_env[PATH_MAX];
+static char g_dylib_path[PATH_MAX];
+static char g_packet_path_env[PATH_MAX];
+static char g_debug_env[64];
+static char g_trace_env[64];
+static char g_udp_strict_env[64];
+static char g_managed_root_env[PATH_MAX];
+static char g_managed_root_raw[PATH_MAX];
+static char g_managed_root_real[PATH_MAX];
+static char g_user_data_dir_env[PATH_MAX];
+static char g_user_data_dir_raw[PATH_MAX];
+static char g_user_data_dir_real[PATH_MAX];
+static char g_signing_identity[256];
+static char g_entitlements_path[PATH_MAX];
+static char g_http_proxy_env[2048];
+static char g_https_proxy_env[2048];
+static char g_HTTP_PROXY_env[2048];
+static char g_HTTPS_PROXY_env[2048];
 static bool g_debug_enabled = false;
 static _Thread_local int in_drover_hook = 0;
 
@@ -979,16 +1010,20 @@ static bool udp_strict_enabled(void) {
 /* FD State Table Operations (O(1) lock-free for fd < 65536)                 */
 /* ------------------------------------------------------------------------- */
 
+/* Lock hierarchy: g_resign_lock -> g_high_fd_lock (fclose under g_resign_lock may clear high fd). */
 static void atfork_prepare(void) {
+    pthread_mutex_lock(&g_resign_lock);
     pthread_mutex_lock(&g_high_fd_lock);
 }
 
 static void atfork_parent(void) {
     pthread_mutex_unlock(&g_high_fd_lock);
+    pthread_mutex_unlock(&g_resign_lock);
 }
 
 static void atfork_child(void) {
     pthread_mutex_unlock(&g_high_fd_lock);
+    pthread_mutex_unlock(&g_resign_lock);
 }
 
 static ssize_t high_fd_find_unlocked(int fd) {
@@ -2636,6 +2671,883 @@ static ssize_t drover_writev_nocancel(int fd, const struct iovec *iov, int iovle
 }
 
 /* ------------------------------------------------------------------------- */
+/* macOS System Proxy API Spoofing (CFNetwork / SystemConfiguration)         */
+/* ------------------------------------------------------------------------- */
+
+static bool should_spoof_system_proxy(void) {
+    return g_proxy.is_specified &&
+           (g_proxy.mode == DROVER_PROXY_HTTP || g_proxy.mode == DROVER_PROXY_SOCKS5) &&
+           g_proxy.host[0] != '\0' &&
+           g_proxy.port > 0u;
+}
+
+static CFDictionaryRef create_spoofed_proxy_dictionary(void) {
+    char host_buf[sizeof(g_proxy.host)];
+    size_t host_len = strlen(g_proxy.host);
+    if (host_len >= 3u && g_proxy.host[0] == '[' && g_proxy.host[host_len - 1u] == ']') {
+        memcpy(host_buf, g_proxy.host + 1u, host_len - 2u);
+        host_buf[host_len - 2u] = '\0';
+    } else {
+        memcpy(host_buf, g_proxy.host, host_len + 1u);
+    }
+
+    int one = 1;
+    int zero = 0;
+    int port_val = (int)g_proxy.port;
+
+    CFNumberRef num_one = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &one);
+    CFNumberRef num_zero = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &zero);
+    CFNumberRef num_port = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &port_val);
+    CFStringRef str_host = CFStringCreateWithCString(
+        kCFAllocatorDefault, host_buf, kCFStringEncodingUTF8
+    );
+    CFArrayRef empty_exceptions = CFArrayCreate(
+        kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks
+    );
+
+    CFDictionaryRef dict = NULL;
+    if (num_one != NULL && num_zero != NULL && num_port != NULL &&
+        str_host != NULL && empty_exceptions != NULL) {
+        const void *keys[10] = {
+            CFSTR("HTTPEnable"),
+            CFSTR("HTTPProxy"),
+            CFSTR("HTTPPort"),
+            CFSTR("HTTPSEnable"),
+            CFSTR("HTTPSProxy"),
+            CFSTR("HTTPSPort"),
+            CFSTR("SOCKSEnable"),
+            CFSTR("ProxyAutoConfigEnable"),
+            CFSTR("ProxyAutoDiscoveryEnable"),
+            CFSTR("ExceptionsList")
+        };
+        const void *values[10] = {
+            num_one,
+            str_host,
+            num_port,
+            num_one,
+            str_host,
+            num_port,
+            num_zero,
+            num_zero,
+            num_zero,
+            empty_exceptions
+        };
+        dict = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys,
+            values,
+            10,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks
+        );
+    }
+
+    if (num_one != NULL) {
+        CFRelease(num_one);
+    }
+    if (num_zero != NULL) {
+        CFRelease(num_zero);
+    }
+    if (num_port != NULL) {
+        CFRelease(num_port);
+    }
+    if (str_host != NULL) {
+        CFRelease(str_host);
+    }
+    if (empty_exceptions != NULL) {
+        CFRelease(empty_exceptions);
+    }
+    return dict;
+}
+
+static CFDictionaryRef drover_cfnetwork_copy_system_proxy_settings(void) {
+    if (in_drover_hook > 0 || !should_spoof_system_proxy()) {
+        return CFNetworkCopySystemProxySettings();
+    }
+    in_drover_hook++;
+    CFDictionaryRef dict = create_spoofed_proxy_dictionary();
+    in_drover_hook--;
+    if (dict != NULL) {
+        return dict;
+    }
+    return CFNetworkCopySystemProxySettings();
+}
+
+static CFDictionaryRef drover_sc_dynamic_store_copy_proxies(SCDynamicStoreRef store) {
+    if (in_drover_hook > 0 || !should_spoof_system_proxy()) {
+        return SCDynamicStoreCopyProxies(store);
+    }
+    in_drover_hook++;
+    CFDictionaryRef dict = create_spoofed_proxy_dictionary();
+    in_drover_hook--;
+    if (dict != NULL) {
+        return dict;
+    }
+    return SCDynamicStoreCopyProxies(store);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Child Process Propagation & UserData Runtime Re-Signing                   */
+/* ------------------------------------------------------------------------- */
+
+#define DROVER_ENTITLEMENT_DYLD_KEY "com.apple.security.cs.allow-dyld-environment-variables"
+#define DROVER_ENTITLEMENT_LIBVAL_KEY "com.apple.security.cs.disable-library-validation"
+#define DROVER_RESIGN_TAIL_SCAN_MAX (2u * 1024u * 1024u)
+
+static void copy_env_if_present(const char *name, char *dst, size_t dst_size) {
+    dst[0] = '\0';
+    const char *val = getenv(name);
+    if (val == NULL || val[0] == '\0') {
+        return;
+    }
+    int n = snprintf(dst, dst_size, "%s", val);
+    if (n < 0 || (size_t)n >= dst_size) {
+        dst[0] = '\0';
+    }
+}
+
+static void normalize_dir_path(const char *src, char *dst, size_t dst_size) {
+    if (dst == NULL || dst_size == 0) {
+        return;
+    }
+    if (src == NULL || src[0] == '\0') {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    while (len > 1u && src[len - 1u] == '/') {
+        len--;
+    }
+    if (len >= dst_size) {
+        dst[0] = '\0';
+        return;
+    }
+    if (src != dst) {
+        memmove(dst, src, len);
+    }
+    dst[len] = '\0';
+}
+
+static bool path_is_within_dir(const char *candidate, const char *root) {
+    if (candidate == NULL || candidate[0] == '\0' || root == NULL || root[0] == '\0') {
+        return false;
+    }
+    size_t root_len = strlen(root);
+    if (strncmp(candidate, root, root_len) != 0) {
+        return false;
+    }
+    if (root_len == 1u && root[0] == '/') {
+        return true;
+    }
+    return candidate[root_len] == '\0' || candidate[root_len] == '/';
+}
+
+static bool path_matches_boundary(
+    const char *raw_path,
+    const char *resolved_path,
+    const char *root_raw,
+    const char *root_real
+) {
+    if (root_raw[0] == '\0' && root_real[0] == '\0') {
+        return false;
+    }
+    char lazy_real[PATH_MAX];
+    char tmp_real[PATH_MAX];
+    const char *effective_real = root_real;
+    if (effective_real[0] == '\0' && root_raw[0] != '\0') {
+        if (realpath(root_raw, tmp_real) != NULL) {
+            normalize_dir_path(tmp_real, lazy_real, sizeof(lazy_real));
+            effective_real = lazy_real;
+        }
+    }
+    if (path_is_within_dir(raw_path, root_raw) ||
+        path_is_within_dir(raw_path, effective_real)) {
+        return true;
+    }
+    if (resolved_path != NULL && resolved_path[0] != '\0') {
+        if (path_is_within_dir(resolved_path, root_raw) ||
+            path_is_within_dir(resolved_path, effective_real)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_macho_magic(const uint8_t hdr[4]) {
+    uint32_t magic = 0;
+    memcpy(&magic, hdr, sizeof(magic));
+    return magic == 0xFEEDFACEu || magic == 0xCEFAEDFEu ||
+           magic == 0xFEEDFACFu || magic == 0xCFFAEDFEu ||
+           magic == 0xCAFEBABEu || magic == 0xBEBAFECAu ||
+           magic == 0xCAFEBABFu || magic == 0xBFBAFECAu;
+}
+
+static const uint8_t *find_literal_bytes(
+    const uint8_t *haystack,
+    size_t haystack_len,
+    const char *needle
+) {
+    size_t needle_len = strlen(needle);
+    if (needle_len == 0 || haystack_len < needle_len) {
+        return NULL;
+    }
+    for (size_t i = 0; i <= haystack_len - needle_len; i++) {
+        if (memcmp(haystack + i, needle, needle_len) == 0) {
+            return haystack + i;
+        }
+    }
+    return NULL;
+}
+
+static bool xml_entitlement_is_true(const uint8_t *xml, size_t xml_len, const char *key_xml) {
+    const uint8_t *key_pos = find_literal_bytes(xml, xml_len, key_xml);
+    if (key_pos == NULL) {
+        return false;
+    }
+    const uint8_t *after_key = key_pos + strlen(key_xml);
+    const uint8_t *xml_end = xml + xml_len;
+    while (after_key < xml_end && ascii_isspace(*after_key)) {
+        after_key++;
+    }
+    if ((size_t)(xml_end - after_key) < 7u || memcmp(after_key, "<true", 5u) != 0) {
+        return false;
+    }
+    const uint8_t *p = after_key + 5u;
+    while (p < xml_end && ascii_isspace(*p)) {
+        p++;
+    }
+    return (size_t)(xml_end - p) >= 2u && p[0] == '/' && p[1] == '>';
+}
+
+static bool macho_has_drover_entitlements(const uint8_t *buf, size_t len) {
+    /* Locate Apple CSSLOT_ENTITLEMENTS blob (big-endian magic 0xFADE7171) and require
+     * BOTH allow-dyld-environment-variables and disable-library-validation to be <true/>. */
+    static const char kDyldKeyXml[] = "<key>" DROVER_ENTITLEMENT_DYLD_KEY "</key>";
+    static const char kLibValKeyXml[] = "<key>" DROVER_ENTITLEMENT_LIBVAL_KEY "</key>";
+
+    if (buf == NULL || len < 16u) {
+        return false;
+    }
+    for (size_t i = 0; i + 8u <= len; i++) {
+        if (buf[i] != 0xFAu || buf[i + 1u] != 0xDEu ||
+            buf[i + 2u] != 0x71u || buf[i + 3u] != 0x71u) {
+            continue;
+        }
+        uint32_t blob_len =
+            ((uint32_t)buf[i + 4u] << 24) |
+            ((uint32_t)buf[i + 5u] << 16) |
+            ((uint32_t)buf[i + 6u] << 8) |
+            (uint32_t)buf[i + 7u];
+        if (blob_len < 16u || blob_len > 256u * 1024u || (size_t)blob_len > len - i) {
+            continue;
+        }
+        const uint8_t *xml = buf + i + 8u;
+        size_t xml_len = (size_t)blob_len - 8u;
+        if (xml_entitlement_is_true(xml, xml_len, kDyldKeyXml) &&
+            xml_entitlement_is_true(xml, xml_len, kLibValKeyXml)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool env_entry_has_key(const char *entry, const char *key) {
+    size_t key_len = strlen(key);
+    return strncmp(entry, key, key_len) == 0 && entry[key_len] == '=';
+}
+
+static char *make_env_kv(const char *key, const char *val) {
+    size_t key_len = strlen(key);
+    size_t val_len = strlen(val);
+    char *item = (char *)malloc(key_len + 1u + val_len + 1u);
+    if (item == NULL) {
+        return NULL;
+    }
+    memcpy(item, key, key_len);
+    item[key_len] = '=';
+    memcpy(item + key_len + 1u, val, val_len + 1u);
+    return item;
+}
+
+static void free_envp_array(char **arr) {
+    if (arr == NULL) {
+        return;
+    }
+    for (size_t i = 0; arr[i] != NULL; i++) {
+        secure_zero(arr[i], strlen(arr[i]));
+        free(arr[i]);
+    }
+    free(arr);
+}
+
+static char **build_codesign_clean_envp(void) {
+    char ***env_ptr = _NSGetEnviron();
+    char *const *src = (env_ptr != NULL && *env_ptr != NULL) ? *env_ptr : NULL;
+
+    size_t count = 0;
+    if (src != NULL) {
+        while (src[count] != NULL) {
+            count++;
+        }
+    }
+
+    char **out = (char **)calloc(count + 1u, sizeof(char *));
+    if (out == NULL) {
+        return NULL;
+    }
+
+    size_t pos = 0;
+    if (src != NULL) {
+        for (size_t i = 0; i < count; i++) {
+            if (env_entry_has_key(src[i], "DYLD_INSERT_LIBRARIES") ||
+                env_entry_has_key(src[i], "DYLD_FORCE_FLAT_NAMESPACE")) {
+                continue;
+            }
+            size_t len = strlen(src[i]);
+            char *dup = (char *)malloc(len + 1u);
+            if (dup == NULL) {
+                free_envp_array(out);
+                return NULL;
+            }
+            memcpy(dup, src[i], len + 1u);
+            out[pos++] = dup;
+        }
+    }
+    out[pos] = NULL;
+    return out;
+}
+
+static void maybe_resign_userdata_binary(const char *target_path) {
+    if (target_path == NULL || target_path[0] == '\0' ||
+        g_signing_identity[0] == '\0' || g_entitlements_path[0] == '\0') {
+        return;
+    }
+
+    int saved_errno = errno;
+
+    struct stat ent_st;
+    if (stat(g_entitlements_path, &ent_st) != 0 || !S_ISREG(ent_st.st_mode)) {
+        errno = saved_errno;
+        return;
+    }
+
+    pthread_mutex_lock(&g_resign_lock);
+
+    FILE *fp = fopen(target_path, "rb");
+    if (fp == NULL) {
+        pthread_mutex_unlock(&g_resign_lock);
+        errno = saved_errno;
+        return;
+    }
+
+    struct stat st;
+    bool need_resign = false;
+    if (fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4) {
+        uint8_t hdr[4];
+        if (fread(hdr, 1u, sizeof(hdr), fp) == sizeof(hdr) && is_macho_magic(hdr)) {
+            off_t file_size = st.st_size;
+            off_t scan_offset = 0;
+            size_t scan_len = (size_t)file_size;
+            if (file_size > (off_t)DROVER_RESIGN_TAIL_SCAN_MAX) {
+                scan_offset = file_size - (off_t)DROVER_RESIGN_TAIL_SCAN_MAX;
+                scan_len = DROVER_RESIGN_TAIL_SCAN_MAX;
+            }
+            if (fseeko(fp, scan_offset, SEEK_SET) == 0) {
+                uint8_t *tail = (uint8_t *)malloc(scan_len);
+                if (tail != NULL) {
+                    size_t nread = fread(tail, 1u, scan_len, fp);
+                    need_resign = !macho_has_drover_entitlements(tail, nread);
+                    free(tail);
+                }
+            }
+        }
+    }
+    fclose(fp);
+
+    if (!need_resign) {
+        pthread_mutex_unlock(&g_resign_lock);
+        errno = saved_errno;
+        return;
+    }
+
+    char **cs_envp = build_codesign_clean_envp();
+    if (cs_envp == NULL) {
+        pthread_mutex_unlock(&g_resign_lock);
+        errno = saved_errno;
+        return;
+    }
+
+    char arg_bin[] = "/usr/bin/codesign";
+    char arg_force[] = "--force";
+    char arg_sign[] = "--sign";
+    char arg_ts[] = "--timestamp=none";
+    char arg_opts[] = "--options";
+    char arg_runtime[] = "runtime";
+    char arg_ent[] = "--entitlements";
+    char arg_id[sizeof(g_signing_identity)];
+    char arg_ent_path[sizeof(g_entitlements_path)];
+    char arg_target[PATH_MAX];
+
+    snprintf(arg_id, sizeof(arg_id), "%s", g_signing_identity);
+    snprintf(arg_ent_path, sizeof(arg_ent_path), "%s", g_entitlements_path);
+    int tn = snprintf(arg_target, sizeof(arg_target), "%s", target_path);
+    if (tn <= 0 || (size_t)tn >= sizeof(arg_target)) {
+        free_envp_array(cs_envp);
+        pthread_mutex_unlock(&g_resign_lock);
+        errno = saved_errno;
+        return;
+    }
+
+    char *cs_argv[12];
+    size_t argc = 0;
+    cs_argv[argc++] = arg_bin;
+    cs_argv[argc++] = arg_force;
+    cs_argv[argc++] = arg_sign;
+    cs_argv[argc++] = arg_id;
+    cs_argv[argc++] = arg_ts;
+    if (strcmp(arg_id, "-") != 0) {
+        cs_argv[argc++] = arg_opts;
+        cs_argv[argc++] = arg_runtime;
+    }
+    cs_argv[argc++] = arg_ent;
+    cs_argv[argc++] = arg_ent_path;
+    cs_argv[argc++] = arg_target;
+    cs_argv[argc] = NULL;
+
+    posix_spawn_file_actions_t fa;
+    bool have_fa = (posix_spawn_file_actions_init(&fa) == 0);
+    if (have_fa) {
+        if (posix_spawn_file_actions_addopen(
+                &fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
+            posix_spawn_file_actions_addopen(
+                &fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
+            posix_spawn_file_actions_destroy(&fa);
+            have_fa = false;
+        }
+    }
+
+    pid_t cs_pid = -1;
+    int spawn_rc = posix_spawn(
+        &cs_pid, "/usr/bin/codesign", have_fa ? &fa : NULL, NULL, cs_argv, cs_envp
+    );
+    if (have_fa) {
+        posix_spawn_file_actions_destroy(&fa);
+    }
+    free_envp_array(cs_envp);
+
+    int exit_rc = -1;
+    if (spawn_rc == 0 && cs_pid > 0) {
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(cs_pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited == cs_pid && WIFEXITED(status)) {
+            exit_rc = WEXITSTATUS(status);
+        }
+    }
+
+    pthread_mutex_unlock(&g_resign_lock);
+
+    drover_log("[drover] resigned child path=%s rc=%d\n", target_path, exit_rc);
+    errno = saved_errno;
+}
+
+static bool colon_list_contains(const char *list, const char *needle) {
+    size_t needle_len = strlen(needle);
+    if (list == NULL || needle_len == 0) {
+        return false;
+    }
+    const char *p = list;
+    while (*p != '\0') {
+        const char *colon = strchr(p, ':');
+        size_t seg_len = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+        if (seg_len == needle_len && memcmp(p, needle, needle_len) == 0) {
+            return true;
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
+}
+
+static size_t percent_encode_userinfo(const char *src, char *dst, size_t dst_cap) {
+    static const char kHex[] = "0123456789ABCDEF";
+    size_t out = 0;
+    for (const uint8_t *p = (const uint8_t *)src; *p != 0; p++) {
+        uint8_t b = *p;
+        bool unreserved = ascii_isalnum(b) || b == '-' || b == '.' || b == '_' || b == '~';
+        if (unreserved) {
+            if (out + 1u >= dst_cap) {
+                return 0;
+            }
+            dst[out++] = (char)b;
+        } else {
+            if (out + 3u >= dst_cap) {
+                return 0;
+            }
+            dst[out++] = '%';
+            dst[out++] = kHex[(b >> 4) & 0x0Fu];
+            dst[out++] = kHex[b & 0x0Fu];
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static bool format_fallback_http_proxy_env(char *out, size_t out_cap) {
+    if (!should_spoof_system_proxy()) {
+        return false;
+    }
+    if (g_proxy.mode == DROVER_PROXY_HTTP && g_proxy.has_auth) {
+        char enc_user[1536];
+        char enc_pass[1536];
+        enc_user[0] = '\0';
+        enc_pass[0] = '\0';
+        if (percent_encode_userinfo(g_proxy.login, enc_user, sizeof(enc_user)) == 0 ||
+            percent_encode_userinfo(g_proxy.password, enc_pass, sizeof(enc_pass)) == 0) {
+            secure_zero(enc_user, sizeof(enc_user));
+            secure_zero(enc_pass, sizeof(enc_pass));
+            return false;
+        }
+        int n = snprintf(
+            out, out_cap, "http://%s:%s@%s:%u",
+            enc_user, enc_pass, g_proxy.host, (unsigned)g_proxy.port
+        );
+        secure_zero(enc_user, sizeof(enc_user));
+        secure_zero(enc_pass, sizeof(enc_pass));
+        return n > 0 && (size_t)n < out_cap;
+    }
+    int n = snprintf(out, out_cap, "http://%s:%u", g_proxy.host, (unsigned)g_proxy.port);
+    return n > 0 && (size_t)n < out_cap;
+}
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} drover_env_vec_t;
+
+static bool env_vec_push_kv(drover_env_vec_t *vec, const char *key, const char *val) {
+    if (vec->count + 2u > vec->cap) {
+        size_t new_cap = (vec->cap == 0) ? 32u : vec->cap * 2u;
+        char **grown = (char **)realloc(vec->items, new_cap * sizeof(char *));
+        if (grown == NULL) {
+            return false;
+        }
+        vec->items = grown;
+        vec->cap = new_cap;
+    }
+    char *kv = make_env_kv(key, val);
+    if (kv == NULL) {
+        return false;
+    }
+    vec->items[vec->count++] = kv;
+    vec->items[vec->count] = NULL;
+    return true;
+}
+
+static bool env_vec_push_raw(drover_env_vec_t *vec, const char *entry) {
+    if (vec->count + 2u > vec->cap) {
+        size_t new_cap = (vec->cap == 0) ? 32u : vec->cap * 2u;
+        char **grown = (char **)realloc(vec->items, new_cap * sizeof(char *));
+        if (grown == NULL) {
+            return false;
+        }
+        vec->items = grown;
+        vec->cap = new_cap;
+    }
+    size_t len = strlen(entry);
+    char *dup = (char *)malloc(len + 1u);
+    if (dup == NULL) {
+        return false;
+    }
+    memcpy(dup, entry, len + 1u);
+    vec->items[vec->count++] = dup;
+    vec->items[vec->count] = NULL;
+    return true;
+}
+
+static char **build_merged_child_envp(char *const envp[]) {
+    char ***env_ptr = _NSGetEnviron();
+    char *const *src = (envp != NULL) ? envp : ((env_ptr != NULL) ? *env_ptr : NULL);
+
+    bool proxy_active = should_spoof_system_proxy();
+    const char *existing_dyld = NULL;
+
+    drover_env_vec_t vec = { NULL, 0, 0 };
+    if (src != NULL) {
+        for (size_t i = 0; src[i] != NULL; i++) {
+            const char *entry = src[i];
+            if (env_entry_has_key(entry, "DYLD_INSERT_LIBRARIES")) {
+                existing_dyld = entry + sizeof("DYLD_INSERT_LIBRARIES") - 1u + 1u;
+                continue;
+            }
+            if ((g_config_dir_env[0] != '\0' && env_entry_has_key(entry, "DROVER_CONFIG_DIR")) ||
+                (g_packet_path_env[0] != '\0' && env_entry_has_key(entry, "DROVER_PACKET_PATH")) ||
+                (g_debug_env[0] != '\0' && env_entry_has_key(entry, "DROVER_DEBUG")) ||
+                (g_trace_env[0] != '\0' && env_entry_has_key(entry, "DROVER_TRACE")) ||
+                (g_udp_strict_env[0] != '\0' && env_entry_has_key(entry, "DROVER_UDP_STRICT")) ||
+                (g_user_data_dir_env[0] != '\0' && env_entry_has_key(entry, "DISCORD_USER_DATA_DIR")) ||
+                (g_managed_root_env[0] != '\0' && env_entry_has_key(entry, "DROVER_MANAGED_ROOT")) ||
+                (g_signing_identity[0] != '\0' && env_entry_has_key(entry, "DROVER_SIGNING_IDENTITY")) ||
+                (g_entitlements_path[0] != '\0' && env_entry_has_key(entry, "DROVER_ENTITLEMENTS_PATH"))) {
+                continue;
+            }
+            if (proxy_active &&
+                (env_entry_has_key(entry, "http_proxy") ||
+                 env_entry_has_key(entry, "https_proxy") ||
+                 env_entry_has_key(entry, "HTTP_PROXY") ||
+                 env_entry_has_key(entry, "HTTPS_PROXY") ||
+                 env_entry_has_key(entry, "no_proxy") ||
+                 env_entry_has_key(entry, "NO_PROXY"))) {
+                continue;
+            }
+            if (!env_vec_push_raw(&vec, entry)) {
+                free_envp_array(vec.items);
+                return NULL;
+            }
+        }
+    }
+
+    if (g_dylib_path[0] != '\0') {
+        if (existing_dyld != NULL && existing_dyld[0] != '\0') {
+            if (colon_list_contains(existing_dyld, g_dylib_path)) {
+                if (!env_vec_push_kv(&vec, "DYLD_INSERT_LIBRARIES", existing_dyld)) {
+                    free_envp_array(vec.items);
+                    return NULL;
+                }
+            } else {
+                size_t dlen = strlen(g_dylib_path);
+                size_t elen = strlen(existing_dyld);
+                char *joined = (char *)malloc(dlen + 1u + elen + 1u);
+                if (joined == NULL) {
+                    free_envp_array(vec.items);
+                    return NULL;
+                }
+                memcpy(joined, g_dylib_path, dlen);
+                joined[dlen] = ':';
+                memcpy(joined + dlen + 1u, existing_dyld, elen + 1u);
+                bool ok = env_vec_push_kv(&vec, "DYLD_INSERT_LIBRARIES", joined);
+                free(joined);
+                if (!ok) {
+                    free_envp_array(vec.items);
+                    return NULL;
+                }
+            }
+        } else {
+            if (!env_vec_push_kv(&vec, "DYLD_INSERT_LIBRARIES", g_dylib_path)) {
+                free_envp_array(vec.items);
+                return NULL;
+            }
+        }
+    } else if (existing_dyld != NULL && existing_dyld[0] != '\0') {
+        if (!env_vec_push_kv(&vec, "DYLD_INSERT_LIBRARIES", existing_dyld)) {
+            free_envp_array(vec.items);
+            return NULL;
+        }
+    }
+
+    if ((g_config_dir_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_CONFIG_DIR", g_config_dir_env)) ||
+        (g_packet_path_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_PACKET_PATH", g_packet_path_env)) ||
+        (g_debug_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_DEBUG", g_debug_env)) ||
+        (g_trace_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_TRACE", g_trace_env)) ||
+        (g_udp_strict_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_UDP_STRICT", g_udp_strict_env)) ||
+        (g_user_data_dir_env[0] != '\0' && !env_vec_push_kv(&vec, "DISCORD_USER_DATA_DIR", g_user_data_dir_env)) ||
+        (g_managed_root_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_MANAGED_ROOT", g_managed_root_env)) ||
+        (g_signing_identity[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_SIGNING_IDENTITY", g_signing_identity)) ||
+        (g_entitlements_path[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_ENTITLEMENTS_PATH", g_entitlements_path))) {
+        free_envp_array(vec.items);
+        return NULL;
+    }
+
+    if (proxy_active) {
+        char fallback[2048];
+        fallback[0] = '\0';
+        const char *primary = NULL;
+        if (g_http_proxy_env[0] != '\0') {
+            primary = g_http_proxy_env;
+        } else if (g_https_proxy_env[0] != '\0') {
+            primary = g_https_proxy_env;
+        } else if (g_HTTP_PROXY_env[0] != '\0') {
+            primary = g_HTTP_PROXY_env;
+        } else if (g_HTTPS_PROXY_env[0] != '\0') {
+            primary = g_HTTPS_PROXY_env;
+        } else if (format_fallback_http_proxy_env(fallback, sizeof(fallback))) {
+            primary = fallback;
+        }
+
+        const char *v_http = (g_http_proxy_env[0] != '\0') ? g_http_proxy_env : primary;
+        const char *v_https = (g_https_proxy_env[0] != '\0') ? g_https_proxy_env : primary;
+        const char *v_HTTP = (g_HTTP_PROXY_env[0] != '\0') ? g_HTTP_PROXY_env : primary;
+        const char *v_HTTPS = (g_HTTPS_PROXY_env[0] != '\0') ? g_HTTPS_PROXY_env : primary;
+
+        bool ok = true;
+        if (v_http != NULL && ok) {
+            ok = env_vec_push_kv(&vec, "http_proxy", v_http);
+        }
+        if (v_https != NULL && ok) {
+            ok = env_vec_push_kv(&vec, "https_proxy", v_https);
+        }
+        if (v_HTTP != NULL && ok) {
+            ok = env_vec_push_kv(&vec, "HTTP_PROXY", v_HTTP);
+        }
+        if (v_HTTPS != NULL && ok) {
+            ok = env_vec_push_kv(&vec, "HTTPS_PROXY", v_HTTPS);
+        }
+        secure_zero(fallback, sizeof(fallback));
+        if (!ok) {
+            free_envp_array(vec.items);
+            return NULL;
+        }
+    }
+
+    if (vec.items == NULL) {
+        vec.items = (char **)calloc(1u, sizeof(char *));
+    }
+    return vec.items;
+}
+
+static bool classify_child_target(
+    const char *path,
+    char resolved_out[PATH_MAX],
+    bool *in_managed_out,
+    bool *in_userdata_out
+) {
+    resolved_out[0] = '\0';
+    *in_managed_out = false;
+    *in_userdata_out = false;
+
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    if (g_managed_root_raw[0] == '\0' && g_user_data_dir_raw[0] == '\0') {
+        return false;
+    }
+
+    int saved_errno = errno;
+    if (realpath(path, resolved_out) == NULL) {
+        resolved_out[0] = '\0';
+    }
+
+    *in_managed_out = path_matches_boundary(
+        path, resolved_out, g_managed_root_raw, g_managed_root_real
+    );
+    *in_userdata_out = path_matches_boundary(
+        path, resolved_out, g_user_data_dir_raw, g_user_data_dir_real
+    );
+    errno = saved_errno;
+    return *in_managed_out || *in_userdata_out;
+}
+
+static int drover_posix_spawn(
+    pid_t *pid,
+    const char *path,
+    const posix_spawn_file_actions_t *file_actions,
+    const posix_spawnattr_t *attrp,
+    char *const argv[],
+    char *const envp[]
+) {
+    if (in_drover_hook > 0 || path == NULL || path[0] == '\0' ||
+        (g_managed_root_raw[0] == '\0' && g_user_data_dir_raw[0] == '\0')) {
+        return posix_spawn(pid, path, file_actions, attrp, argv, envp);
+    }
+
+    in_drover_hook++;
+    char resolved[PATH_MAX];
+    bool in_managed = false;
+    bool in_userdata = false;
+    if (!classify_child_target(path, resolved, &in_managed, &in_userdata)) {
+        int rc = posix_spawn(pid, path, file_actions, attrp, argv, envp);
+        in_drover_hook--;
+        return rc;
+    }
+
+    if (in_userdata) {
+        maybe_resign_userdata_binary(resolved[0] != '\0' ? resolved : path);
+    }
+
+    char **merged_envp = build_merged_child_envp(envp);
+    char *const *effective_envp = (merged_envp != NULL) ? merged_envp : envp;
+    int rc = posix_spawn(pid, path, file_actions, attrp, argv, effective_envp);
+    int saved_errno = errno;
+    free_envp_array(merged_envp);
+    errno = saved_errno;
+    in_drover_hook--;
+    return rc;
+}
+
+static int drover_posix_spawnp(
+    pid_t *pid,
+    const char *file,
+    const posix_spawn_file_actions_t *file_actions,
+    const posix_spawnattr_t *attrp,
+    char *const argv[],
+    char *const envp[]
+) {
+    if (in_drover_hook > 0 || file == NULL || file[0] == '\0' ||
+        strchr(file, '/') == NULL ||
+        (g_managed_root_raw[0] == '\0' && g_user_data_dir_raw[0] == '\0')) {
+        return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+    }
+
+    in_drover_hook++;
+    char resolved[PATH_MAX];
+    bool in_managed = false;
+    bool in_userdata = false;
+    if (!classify_child_target(file, resolved, &in_managed, &in_userdata)) {
+        int rc = posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+        in_drover_hook--;
+        return rc;
+    }
+
+    if (in_userdata) {
+        maybe_resign_userdata_binary(resolved[0] != '\0' ? resolved : file);
+    }
+
+    char **merged_envp = build_merged_child_envp(envp);
+    char *const *effective_envp = (merged_envp != NULL) ? merged_envp : envp;
+    int rc = posix_spawnp(pid, file, file_actions, attrp, argv, effective_envp);
+    int saved_errno = errno;
+    free_envp_array(merged_envp);
+    errno = saved_errno;
+    in_drover_hook--;
+    return rc;
+}
+
+static int drover_execve(const char *path, char *const argv[], char *const envp[]) {
+    if (in_drover_hook > 0 || path == NULL || path[0] == '\0' ||
+        (g_managed_root_raw[0] == '\0' && g_user_data_dir_raw[0] == '\0')) {
+        return execve(path, argv, envp);
+    }
+
+    in_drover_hook++;
+    char resolved[PATH_MAX];
+    bool in_managed = false;
+    bool in_userdata = false;
+    if (!classify_child_target(path, resolved, &in_managed, &in_userdata)) {
+        int rc = execve(path, argv, envp);
+        in_drover_hook--;
+        return rc;
+    }
+
+    if (in_userdata) {
+        maybe_resign_userdata_binary(resolved[0] != '\0' ? resolved : path);
+    }
+
+    char **merged_envp = build_merged_child_envp(envp);
+    char *const *effective_envp = (merged_envp != NULL) ? merged_envp : envp;
+    int rc = execve(path, argv, effective_envp);
+    int saved_errno = errno;
+    free_envp_array(merged_envp);
+    errno = saved_errno;
+    in_drover_hook--;
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Constructor Initialization                                                */
 /* ------------------------------------------------------------------------- */
 
@@ -2660,18 +3572,68 @@ static void drover_init(void) {
     memset(&g_proxy, 0, sizeof(g_proxy));
     g_proxy.mode = DROVER_PROXY_DIRECT;
     g_config_dir[0] = '\0';
+    g_dylib_path[0] = '\0';
 
-    const char *dir = getenv("DROVER_CONFIG_DIR");
-    if (dir != NULL && dir[0] != '\0') {
-        size_t dir_len = strlen(dir);
-        while (dir_len > 1u && dir[dir_len - 1u] == '/') {
-            dir_len--;
-        }
-        if (dir_len < sizeof(g_config_dir)) {
-            memcpy(g_config_dir, dir, dir_len);
-            g_config_dir[dir_len] = '\0';
+    /* Capture our own dylib path via dladdr (fallback to DYLD_INSERT_LIBRARIES). */
+    Dl_info self_info;
+    memset(&self_info, 0, sizeof(self_info));
+    if (dladdr((const void *)(uintptr_t)&drover_init, &self_info) != 0 &&
+        self_info.dli_fname != NULL && self_info.dli_fname[0] != '\0') {
+        char self_real[PATH_MAX];
+        const char *chosen = (realpath(self_info.dli_fname, self_real) != NULL)
+                                 ? self_real
+                                 : self_info.dli_fname;
+        int n = snprintf(g_dylib_path, sizeof(g_dylib_path), "%s", chosen);
+        if (n < 0 || (size_t)n >= sizeof(g_dylib_path)) {
+            g_dylib_path[0] = '\0';
         }
     }
+    if (g_dylib_path[0] == '\0') {
+        const char *env_dyld = getenv("DYLD_INSERT_LIBRARIES");
+        if (env_dyld != NULL && env_dyld[0] != '\0') {
+            const char *colon = strchr(env_dyld, ':');
+            size_t len = (colon != NULL) ? (size_t)(colon - env_dyld) : strlen(env_dyld);
+            if (len > 0 && len < sizeof(g_dylib_path)) {
+                memcpy(g_dylib_path, env_dyld, len);
+                g_dylib_path[len] = '\0';
+            }
+        }
+    }
+
+    copy_env_if_present("DROVER_CONFIG_DIR", g_config_dir_env, sizeof(g_config_dir_env));
+    normalize_dir_path(g_config_dir_env, g_config_dir, sizeof(g_config_dir));
+
+    copy_env_if_present("DROVER_PACKET_PATH", g_packet_path_env, sizeof(g_packet_path_env));
+    copy_env_if_present("DROVER_DEBUG", g_debug_env, sizeof(g_debug_env));
+    copy_env_if_present("DROVER_TRACE", g_trace_env, sizeof(g_trace_env));
+    copy_env_if_present("DROVER_UDP_STRICT", g_udp_strict_env, sizeof(g_udp_strict_env));
+
+    copy_env_if_present("DROVER_MANAGED_ROOT", g_managed_root_env, sizeof(g_managed_root_env));
+    normalize_dir_path(g_managed_root_env, g_managed_root_raw, sizeof(g_managed_root_raw));
+    g_managed_root_real[0] = '\0';
+    if (g_managed_root_raw[0] != '\0') {
+        char tmp_real[PATH_MAX];
+        if (realpath(g_managed_root_raw, tmp_real) != NULL) {
+            normalize_dir_path(tmp_real, g_managed_root_real, sizeof(g_managed_root_real));
+        }
+    }
+
+    copy_env_if_present("DISCORD_USER_DATA_DIR", g_user_data_dir_env, sizeof(g_user_data_dir_env));
+    normalize_dir_path(g_user_data_dir_env, g_user_data_dir_raw, sizeof(g_user_data_dir_raw));
+    g_user_data_dir_real[0] = '\0';
+    if (g_user_data_dir_raw[0] != '\0') {
+        char tmp_real[PATH_MAX];
+        if (realpath(g_user_data_dir_raw, tmp_real) != NULL) {
+            normalize_dir_path(tmp_real, g_user_data_dir_real, sizeof(g_user_data_dir_real));
+        }
+    }
+
+    copy_env_if_present("DROVER_SIGNING_IDENTITY", g_signing_identity, sizeof(g_signing_identity));
+    copy_env_if_present("DROVER_ENTITLEMENTS_PATH", g_entitlements_path, sizeof(g_entitlements_path));
+    copy_env_if_present("http_proxy", g_http_proxy_env, sizeof(g_http_proxy_env));
+    copy_env_if_present("https_proxy", g_https_proxy_env, sizeof(g_https_proxy_env));
+    copy_env_if_present("HTTP_PROXY", g_HTTP_PROXY_env, sizeof(g_HTTP_PROXY_env));
+    copy_env_if_present("HTTPS_PROXY", g_HTTPS_PROXY_env, sizeof(g_HTTPS_PROXY_env));
 
     if (g_config_dir[0] != '\0') {
         char ini_path[PATH_MAX];
@@ -2737,5 +3699,20 @@ DROVER_DYLD_INTERPOSE(drover_read_nocancel, drover_sys_read_nocancel, read_nocan
 DROVER_DYLD_INTERPOSE(drover_readv_nocancel, drover_sys_readv_nocancel, readv_nocancel);
 DROVER_DYLD_INTERPOSE(drover_write_nocancel, drover_sys_write_nocancel, write_nocancel);
 DROVER_DYLD_INTERPOSE(drover_writev_nocancel, drover_sys_writev_nocancel, writev_nocancel);
+
+DROVER_DYLD_INTERPOSE(
+    drover_cfnetwork_copy_system_proxy_settings,
+    CFNetworkCopySystemProxySettings,
+    cfnetwork_copy_system_proxy_settings
+);
+DROVER_DYLD_INTERPOSE(
+    drover_sc_dynamic_store_copy_proxies,
+    SCDynamicStoreCopyProxies,
+    sc_dynamic_store_copy_proxies
+);
+
+DROVER_DYLD_INTERPOSE(drover_posix_spawn, posix_spawn, posix_spawn);
+DROVER_DYLD_INTERPOSE(drover_posix_spawnp, posix_spawnp, posix_spawnp);
+DROVER_DYLD_INTERPOSE(drover_execve, execve, execve);
 
 #endif /* defined(__APPLE__) && !defined(DROVER_SHIM_TESTING) */

@@ -24,29 +24,68 @@ enum ProxyMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum DiscordClientEngine: String, Sendable {
+    case electron
+    case phoenixOrNative
+
+    var displayName: String {
+        switch self {
+        case .electron: return "Electron"
+        case .phoenixOrNative: return "Phoenix / Native"
+        }
+    }
+
+    static func detect(in bundleURL: URL) -> DiscordClientEngine {
+        let electronFramework = bundleURL
+            .appendingPathComponent("Contents/Frameworks/Electron Framework.framework", isDirectory: true)
+        if FileManager.default.fileExists(atPath: electronFramework.path) {
+            return .electron
+        }
+        return .phoenixOrNative
+    }
+}
+
 struct DiscordApplication: Identifiable, Hashable, Sendable {
     let name: String
     let path: String
     let bundleIdentifier: String?
     let version: String?
+    let engine: DiscordClientEngine
     let isInUserApplications: Bool
+    let isCustom: Bool
 
     var id: String { path }
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
-    /// Stable, space-free channel directory name under `UserData/`.
-    var channelFolderName: String {
+    /// Stable, space-free profile folder name under `UserData/<profileKey>/`.
+    var profileKey: String {
         let stripped = name.replacingOccurrences(of: " ", with: "")
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let sanitized = stripped.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
-        let result = String(sanitized)
-        return result.isEmpty ? "Discord" : result
+        let mapped = stripped.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let trimmed = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "-._"))
+        return trimmed.isEmpty ? "Discord" : trimmed
+    }
+
+    /// Bundle filename used under `Managed/<managedBundleName>`.
+    var managedBundleName: String {
+        let last = url.lastPathComponent
+        if last.lowercased().hasSuffix(".app"), !last.isEmpty {
+            return last
+        }
+        return "\(profileKey).app"
     }
 
     func displayLabel(disambiguateLocation: Bool) -> String {
         var label = name
         if disambiguateLocation {
-            label += isInUserApplications ? " (~/Applications)" : " (/Applications)"
+            if isCustom {
+                let parent = url.deletingLastPathComponent().lastPathComponent
+                label += parent.isEmpty ? " (Custom)" : " (\(parent))"
+            } else {
+                label += isInUserApplications ? " (~/Applications)" : " (/Applications)"
+            }
+        } else if isCustom {
+            label += " (Custom)"
         }
         if let version, !version.isEmpty {
             label += " \(version)"

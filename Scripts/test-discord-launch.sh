@@ -10,6 +10,7 @@ if [[ ! -f "$SHIM" ]]; then
     echo "Shim dylib not found at $SHIM" >&2
     exit 1
 fi
+SHIM="$(cd "$(dirname "$SHIM")" && pwd)/$(basename "$SHIM")"
 
 TEMP_ROOT="$(mktemp -d)"
 DMG="$TEMP_ROOT/Discord.dmg"
@@ -55,13 +56,19 @@ if [[ -n "$SOURCE_DISCORD_APP" && -d "$SOURCE_DISCORD_APP" ]]; then
 else
     echo "Downloading official Discord macOS DMG for launch smoke test..."
     curl --fail --location --retry 3 --retry-delay 2 --silent --show-error \
-        "https://discord.com/api/download?platform=osx" \
+        "https://discord.com/api/download?platform=osx&format=dmg" \
         --output "$DMG"
     hdiutil attach "$DMG" -nobrowse -quiet -mountpoint "$MOUNT"
     MOUNTED=1
     ditto "$MOUNT/Discord.app" "$DISCORD"
     hdiutil detach "$MOUNT" -quiet 2>/dev/null || hdiutil detach "$MOUNT" -force -quiet 2>/dev/null || true
     MOUNTED=0
+fi
+
+EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$DISCORD/Contents/Info.plist" 2>/dev/null || echo Discord)"
+ENGINE="phoenix"
+if [[ -d "$DISCORD/Contents/Frameworks/Electron Framework.framework" ]]; then
+    ENGINE="electron"
 fi
 
 cat > "$ENTITLEMENTS_FULL" <<'PLIST'
@@ -137,12 +144,12 @@ is_main_framework_binary() {
     [[ "$file_name" == "$fw_name" ]]
 }
 
-echo "Preparing managed Discord copy with inside-out signing..."
+echo "Preparing managed Discord copy ($ENGINE) with full Contents/ inside-out signing..."
 cp "$SHIM" "$SIGNED_SHIM"
 xattr -cr "$SIGNED_SHIM" "$DISCORD" 2>/dev/null || true
 sign_target "$SIGNED_SHIM" 0 ""
 
-# 1. Sign all loose non-symlink shared libraries and native addons (deepest paths first)
+# 1. Sign all loose non-symlink shared libraries and native addons across ALL of Contents/
 while IFS= read -r lib; do
     [[ -n "$lib" ]] || continue
     sign_target "$lib" 0 ""
@@ -151,23 +158,34 @@ done < <(
         | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
 )
 
-# 2. Sign any nested standalone Mach-O helper executables inside Frameworks (e.g., chrome_crashpad_handler, ShipIt)
+# 2. Sign standalone Mach-O helper executables across ALL of Contents/ (Phoenix discord_media, updater_bootstrap, crashpad, ShipIt, etc.)
+MAIN_EXEC="$DISCORD/Contents/MacOS/$EXEC_NAME"
 while IFS= read -r helper_bin; do
     [[ -n "$helper_bin" ]] || continue
+    if [[ "$helper_bin" == "$MAIN_EXEC" ]]; then
+        continue
+    fi
+    rel="${helper_bin#"$DISCORD/Contents/"}"
+    if [[ "$rel" == *".app/Contents/MacOS/"* ]]; then
+        continue
+    fi
     if is_main_framework_binary "$helper_bin"; then
         continue
     fi
     if file -b "$helper_bin" | grep -q "Mach-O"; then
-        sign_target "$helper_bin" 1 ""
+        if [[ "$helper_bin" == *".framework/"* ]]; then
+            sign_target "$helper_bin" 1 ""
+        else
+            sign_target "$helper_bin" 1 "$ENTITLEMENTS_FULL"
+        fi
     fi
 done < <(
-    find "$DISCORD/Contents/Frameworks" -type f ! -type l -perm +111 \
+    find "$DISCORD/Contents" -type f ! -type l -perm +111 \
         ! -name "*.dylib" ! -name "*.so" ! -name "*.node" \
-        ! -path "*.app/Contents/MacOS/*" \
         | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
 )
 
-# 3. Sign all nested .framework and .app bundles in a single deepest-first pass
+# 3. Sign all nested .framework and .app bundles across ALL of Contents/ in a single deepest-first pass
 while IFS= read -r bundle_path; do
     [[ -n "$bundle_path" ]] || continue
     case "$bundle_path" in
@@ -184,7 +202,7 @@ while IFS= read -r bundle_path; do
             ;;
     esac
 done < <(
-    find "$DISCORD/Contents/Frameworks" -type d \( -name "*.framework" -o -name "*.app" \) \
+    find "$DISCORD/Contents" -type d \( -name "*.framework" -o -name "*.app" \) \
         | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
 )
 
@@ -197,14 +215,22 @@ if [[ -f "$ROOT/Resources/drover-packet.bin" ]]; then
     cp "$ROOT/Resources/drover-packet.bin" "$CONFIG/drover-packet.bin"
 fi
 
-echo "Launching prepared official Discord with DYLD_INSERT_LIBRARIES and DROVER_DEBUG=1..."
+LAUNCH_ARGS=()
+if [[ "$ENGINE" == "electron" ]]; then
+    LAUNCH_ARGS+=("--user-data-dir=$USER_DATA")
+fi
+
+echo "Launching prepared official Discord ($ENGINE) with DYLD_INSERT_LIBRARIES and DROVER_DEBUG=1..."
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u no_proxy -u NO_PROXY \
     HOME="$TEMP_ROOT/home" \
     DISCORD_USER_DATA_DIR="$USER_DATA" \
+    DROVER_MANAGED_ROOT="$DISCORD" \
+    DROVER_SIGNING_IDENTITY="$SIGNING_IDENTITY" \
+    DROVER_ENTITLEMENTS_PATH="$ENTITLEMENTS_FULL" \
     DROVER_CONFIG_DIR="$CONFIG" \
     DROVER_DEBUG=1 \
     DYLD_INSERT_LIBRARIES="$SIGNED_SHIM" \
-    "$DISCORD/Contents/MacOS/Discord" "--user-data-dir=$USER_DATA" > "$LOG" 2>&1 &
+    "$MAIN_EXEC" ${LAUNCH_ARGS[@]+"${LAUNCH_ARGS[@]}"} > "$LOG" 2>&1 &
 PID=$!
 
 for _ in {1..8}; do

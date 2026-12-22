@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,8 +21,15 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CFNetwork/CFNetwork.h>
+#include <SystemConfiguration/SystemConfiguration.h>
+#endif
 
 #define FAIL(message)                                                           \
     do {                                                                        \
@@ -1491,19 +1499,288 @@ static int test_socks5_auth(void) {
     return 0;
 }
 
+/* -------------------------------------------------------------------------- */
+/* macOS System Proxy API Spoofing Tests (CFNetwork + SCDynamicStore)         */
+/* -------------------------------------------------------------------------- */
+
+#if defined(__APPLE__)
+static bool cf_dict_int_equals(CFDictionaryRef dict, CFStringRef key, int expected) {
+    CFTypeRef value = CFDictionaryGetValue(dict, key);
+    if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID()) {
+        return false;
+    }
+    int actual = -1;
+    if (!CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &actual)) {
+        return false;
+    }
+    return actual == expected;
+}
+
+static bool cf_dict_str_equals(CFDictionaryRef dict, CFStringRef key, const char *expected) {
+    CFTypeRef value = CFDictionaryGetValue(dict, key);
+    if (value == NULL || CFGetTypeID(value) != CFStringGetTypeID()) {
+        return false;
+    }
+    char buf[256];
+    memset(buf, 0, sizeof(buf));
+    if (!CFStringGetCString((CFStringRef)value, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8)) {
+        return false;
+    }
+    return strcmp(buf, expected) == 0;
+}
+
+static bool cf_dict_has_empty_exceptions(CFDictionaryRef dict) {
+    CFTypeRef value = CFDictionaryGetValue(dict, CFSTR("ExceptionsList"));
+    if (value == NULL || CFGetTypeID(value) != CFArrayGetTypeID()) {
+        return false;
+    }
+    return CFArrayGetCount((CFArrayRef)value) == 0;
+}
+
+static int verify_spoofed_proxy_dict(
+    CFDictionaryRef dict,
+    const char *expected_host,
+    int expected_port,
+    const char *api_name
+) {
+    if (dict == NULL) {
+        fprintf(stderr, "::error title=Shim harness assertion::%s returned NULL.\n", api_name);
+        return 1;
+    }
+    bool ok =
+        cf_dict_int_equals(dict, CFSTR("HTTPEnable"), 1) &&
+        cf_dict_str_equals(dict, CFSTR("HTTPProxy"), expected_host) &&
+        cf_dict_int_equals(dict, CFSTR("HTTPPort"), expected_port) &&
+        cf_dict_int_equals(dict, CFSTR("HTTPSEnable"), 1) &&
+        cf_dict_str_equals(dict, CFSTR("HTTPSProxy"), expected_host) &&
+        cf_dict_int_equals(dict, CFSTR("HTTPSPort"), expected_port) &&
+        cf_dict_int_equals(dict, CFSTR("SOCKSEnable"), 0) &&
+        cf_dict_int_equals(dict, CFSTR("ProxyAutoConfigEnable"), 0) &&
+        cf_dict_int_equals(dict, CFSTR("ProxyAutoDiscoveryEnable"), 0) &&
+        cf_dict_has_empty_exceptions(dict);
+    if (!ok) {
+        fprintf(stderr,
+                "::error title=Shim harness assertion::%s did not match expected spoofed proxy %s:%d.\n",
+                api_name, expected_host, expected_port);
+        return 1;
+    }
+    return 0;
+}
+
+static int verify_direct_proxy_dict(CFDictionaryRef dict, const char *api_name) {
+    if (dict == NULL) {
+        return 0;
+    }
+    bool has_fake =
+        cf_dict_int_equals(dict, CFSTR("HTTPEnable"), 1) &&
+        cf_dict_str_equals(dict, CFSTR("HTTPProxy"), "127.0.0.1") &&
+        cf_dict_int_equals(dict, CFSTR("HTTPPort"), 8080);
+    if (has_fake) {
+        fprintf(stderr,
+                "::error title=Shim harness assertion::%s unexpectedly returned spoofed 127.0.0.1:8080 in Direct mode.\n",
+                api_name);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_sysproxy_direct(void) {
+    CFDictionaryRef cf_dict = CFNetworkCopySystemProxySettings();
+    int rc1 = verify_direct_proxy_dict(cf_dict, "CFNetworkCopySystemProxySettings");
+    if (cf_dict != NULL) {
+        CFRelease(cf_dict);
+    }
+    if (rc1 != 0) {
+        return rc1;
+    }
+
+    CFDictionaryRef sc_dict = SCDynamicStoreCopyProxies(NULL);
+    int rc2 = verify_direct_proxy_dict(sc_dict, "SCDynamicStoreCopyProxies");
+    if (sc_dict != NULL) {
+        CFRelease(sc_dict);
+    }
+    if (rc2 != 0) {
+        return rc2;
+    }
+
+    puts("macOS system proxy API Direct-mode passthrough passed.");
+    return 0;
+}
+
+static int test_sysproxy_spoofed(const char *expected_host, int expected_port) {
+    CFDictionaryRef cf_dict = CFNetworkCopySystemProxySettings();
+    int rc1 = verify_spoofed_proxy_dict(cf_dict, expected_host, expected_port,
+                                        "CFNetworkCopySystemProxySettings");
+    if (cf_dict != NULL) {
+        CFRelease(cf_dict);
+    }
+    if (rc1 != 0) {
+        return rc1;
+    }
+
+    CFDictionaryRef sc_dict = SCDynamicStoreCopyProxies(NULL);
+    int rc2 = verify_spoofed_proxy_dict(sc_dict, expected_host, expected_port,
+                                        "SCDynamicStoreCopyProxies");
+    if (sc_dict != NULL) {
+        CFRelease(sc_dict);
+    }
+    if (rc2 != 0) {
+        return rc2;
+    }
+
+    printf("macOS system proxy API spoofing passed (%s:%d via CFNetwork and SCDynamicStore).\n",
+           expected_host, expected_port);
+    return 0;
+}
+#else
+static int test_sysproxy_direct(void) {
+    FAIL("sysproxy tests require macOS.");
+}
+
+static int test_sysproxy_spoofed(const char *expected_host, int expected_port) {
+    (void)expected_host;
+    (void)expected_port;
+    FAIL("sysproxy tests require macOS.");
+}
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* Phoenix Child Propagation & Runtime Re-Signing Tests                       */
+/* -------------------------------------------------------------------------- */
+
+static int test_phoenix_spawn(const char *child_path) {
+    CHECK(child_path != NULL && child_path[0] != '\0',
+          "phoenix-spawn: missing child executable path.");
+
+    char path_buf[2048];
+    int path_len = snprintf(path_buf, sizeof(path_buf), "%s", child_path);
+    CHECK(path_len > 0 && (size_t)path_len < sizeof(path_buf),
+          "phoenix-spawn: child path too long.");
+
+    char mode_arg[] = "udp-child";
+    char *child_argv[] = { path_buf, mode_arg, NULL };
+
+    /* Intentionally strip DYLD_INSERT_LIBRARIES, DROVER_CONFIG_DIR, and all Drover vars
+       to prove drover_posix_spawn restores them and auto-resigns the UserData binary. */
+    char env_path[] = "PATH=/usr/bin:/bin";
+    char env_home[1024];
+    const char *home = getenv("HOME");
+    int home_len = snprintf(env_home, sizeof(env_home), "HOME=%s",
+                            (home != NULL && home[0] != '\0') ? home : "/tmp");
+    CHECK(home_len > 0 && (size_t)home_len < sizeof(env_home),
+          "phoenix-spawn: HOME path too long.");
+    char *stripped_envp[] = { env_path, env_home, NULL };
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, child_path, NULL, NULL, child_argv, stripped_envp);
+    if (rc != 0) {
+        fprintf(stderr, "phoenix-spawn: posix_spawn returned %d (%s)\n", rc, strerror(rc));
+    }
+    CHECK(rc == 0, "phoenix-spawn: posix_spawn failed.");
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    CHECK(waited == pid, "phoenix-spawn: waitpid failed.");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "phoenix-spawn: child status=0x%x exited=%d code=%d signaled=%d sig=%d\n",
+                status, WIFEXITED(status) ? 1 : 0,
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                WIFSIGNALED(status) ? 1 : 0,
+                WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    }
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "phoenix-spawn: spawned Phoenix child udp-child did not exit with status 0.");
+
+    puts("Phoenix child spawn propagation + auto-resign passed.");
+    return 0;
+}
+
+static int test_udp_child(void) {
+    const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
+    const char *config_dir = getenv("DROVER_CONFIG_DIR");
+    CHECK(inserted != NULL && inserted[0] != '\0',
+          "udp-child: DYLD_INSERT_LIBRARIES was not restored by drover_posix_spawn.");
+    CHECK(config_dir != NULL && config_dir[0] != '\0',
+          "udp-child: DROVER_CONFIG_DIR was not restored by drover_posix_spawn.");
+
+    struct sockaddr_in destination;
+    int receiver = make_udp_receiver(&destination);
+    CHECK(receiver >= 0, "udp-child: could not create UDP receiver.");
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender >= 0, "udp-child: could not create UDP sender.");
+
+    unsigned char discovery[74];
+    fill_discovery_packet(discovery, 0x9D);
+    int64_t t0 = monotonic_ms();
+    CHECK(sendto(sender, discovery, sizeof(discovery), 0,
+                 (const struct sockaddr *)&destination, sizeof(destination)) ==
+              (ssize_t)sizeof(discovery),
+          "udp-child: discovery sendto failed.");
+    int64_t elapsed = monotonic_ms() - t0;
+    CHECK(elapsed >= 35, "udp-child: expected >=35ms prelude pause (~50ms).");
+
+    const char expected_pkt[] = "phoenix-packet-ok";
+    const size_t expected_pkt_len = sizeof(expected_pkt) - 1;
+    unsigned char received[256];
+    ssize_t length;
+
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)expected_pkt_len &&
+              memcmp(received, expected_pkt, expected_pkt_len) == 0,
+          "udp-child: drover-packet.bin payload was not injected in spawned Phoenix child.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x00,
+          "udp-child: 0x00 prelude byte was not injected.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x01,
+          "udp-child: 0x01 prelude byte was not injected.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)sizeof(discovery) &&
+              memcmp(received, discovery, sizeof(discovery)) == 0,
+          "udp-child: original 74-byte discovery datagram did not follow.");
+
+    close(sender);
+    close(receiver);
+    printf("Phoenix child UDP injection verified (elapsed=%lldms).\n", (long long)elapsed);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s udp|udp-no-packet|udp-nonstrict|http|socks5|socks5-auth\n", argv[0]);
+    if (argc < 2) {
+        fprintf(stderr,
+                "Usage: %s udp|udp-no-packet|udp-nonstrict|http|socks5|socks5-auth|"
+                "sysproxy <direct|host port>|phoenix-spawn <child_path>|udp-child\n",
+                argv[0]);
         return 2;
     }
-    if (strcmp(argv[1], "udp") == 0) return test_udp_suite();
-    if (strcmp(argv[1], "udp-no-packet") == 0) return test_udp_no_packet();
-    if (strcmp(argv[1], "udp-nonstrict") == 0) return test_udp_nonstrict();
-    if (strcmp(argv[1], "http") == 0) return test_http_auth_suite();
-    if (strcmp(argv[1], "socks5") == 0) return test_socks5_suite();
-    if (strcmp(argv[1], "socks5-auth") == 0) return test_socks5_auth();
-    FAIL("Unknown test mode.");
+    if (argc == 2 && strcmp(argv[1], "udp") == 0) return test_udp_suite();
+    if (argc == 2 && strcmp(argv[1], "udp-no-packet") == 0) return test_udp_no_packet();
+    if (argc == 2 && strcmp(argv[1], "udp-nonstrict") == 0) return test_udp_nonstrict();
+    if (argc == 2 && strcmp(argv[1], "http") == 0) return test_http_auth_suite();
+    if (argc == 2 && strcmp(argv[1], "socks5") == 0) return test_socks5_suite();
+    if (argc == 2 && strcmp(argv[1], "socks5-auth") == 0) return test_socks5_auth();
+    if (argc == 2 && strcmp(argv[1], "udp-child") == 0) return test_udp_child();
+    if (strcmp(argv[1], "sysproxy") == 0) {
+        if (argc == 3 && strcmp(argv[2], "direct") == 0) {
+            return test_sysproxy_direct();
+        }
+        if (argc == 4) {
+            char *end = NULL;
+            long port = strtol(argv[3], &end, 10);
+            CHECK(end != argv[3] && *end == '\0' && port >= 1 && port <= 65535,
+                  "sysproxy: invalid expected port.");
+            return test_sysproxy_spoofed(argv[2], (int)port);
+        }
+        FAIL("sysproxy requires 'direct' or '<host> <port>'.");
+    }
+    if (argc == 3 && strcmp(argv[1], "phoenix-spawn") == 0) {
+        return test_phoenix_spawn(argv[2]);
+    }
+    FAIL("Unknown test mode or invalid arguments.");
 }

@@ -37,7 +37,8 @@ private final class LockedDataBox: @unchecked Sendable {
 
 enum SigningManager {
     static let localCertificateName = "Discord Drover Local Signing"
-    static let markerSchemaVersion = "drover-mac-v2"
+    static let markerSchemaVersion = "drover-mac-v3"
+    private static let dyldEntitlementNeedle = Data("<key>com.apple.security.cs.allow-dyld-environment-variables</key>".utf8)
 
     static var currentMacOSVersion: OperatingSystemVersion {
         ProcessInfo.processInfo.operatingSystemVersion
@@ -527,6 +528,24 @@ enum SigningManager {
     </plist>
     """
 
+    static func fullEntitlementsURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("drover-full.plist")
+    }
+
+    static func gpuEntitlementsURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("drover-gpu.plist")
+    }
+
+    @discardableResult
+    static func ensureEntitlementsFiles(in directory: URL) throws -> (full: URL, gpu: URL) {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fullURL = fullEntitlementsURL(in: directory)
+        let gpuURL = gpuEntitlementsURL(in: directory)
+        try fullEntitlementsPlist.write(to: fullURL, atomically: true, encoding: .utf8)
+        try gpuEntitlementsPlist.write(to: gpuURL, atomically: true, encoding: .utf8)
+        return (fullURL, gpuURL)
+    }
+
     static func signShim(_ shimURL: URL, identity: SigningIdentity) throws {
         try codesign(
             target: shimURL,
@@ -543,20 +562,24 @@ enum SigningManager {
         progress: (@Sendable (String) -> Void)? = nil
     ) throws {
         let fileManager = FileManager.default
-        try fileManager.createDirectory(at: entitlementsDirectory, withIntermediateDirectories: true)
-
-        let fullEntitlementsURL = entitlementsDirectory.appendingPathComponent("drover-full.plist")
-        let gpuEntitlementsURL = entitlementsDirectory.appendingPathComponent("drover-gpu.plist")
-        try fullEntitlementsPlist.write(to: fullEntitlementsURL, atomically: true, encoding: .utf8)
-        try gpuEntitlementsPlist.write(to: gpuEntitlementsURL, atomically: true, encoding: .utf8)
+        let entitlements = try ensureEntitlementsFiles(in: entitlementsDirectory)
+        let fullEntitlementsURL = entitlements.full
+        let gpuEntitlementsURL = entitlements.gpu
 
         let contentsURL = application.appendingPathComponent("Contents", isDirectory: true)
-        let frameworksURL = contentsURL.appendingPathComponent("Frameworks", isDirectory: true)
-        let resolvedFrameworksPrefix = frameworksURL.resolvingSymlinksInPath().path + "/"
+        let resolvedContentsPrefix = contentsURL.resolvingSymlinksInPath().path + "/"
+        let rootExecutableName = readInfoPlist(of: application)?["CFBundleExecutable"] as? String
+        let rootMainExecutableResolved = rootExecutableName.map {
+            contentsURL
+                .appendingPathComponent("MacOS", isDirectory: true)
+                .appendingPathComponent($0)
+                .resolvingSymlinksInPath()
+                .path
+        }
 
         let libraryExtensions: Set<String> = ["dylib", "so", "node"]
         var libraries: [URL] = []
-        var nestedFrameworkExecutables: [URL] = []
+        var standaloneExecutables: [(url: URL, insideFramework: Bool)] = []
         var nestedBundles: [(url: URL, isApp: Bool)] = []
         var seenResolvedPaths = Set<String>()
 
@@ -593,14 +616,20 @@ enum SigningManager {
                     continue
                 }
 
-                // Detect standalone Mach-O helper executables inside Frameworks (e.g. chrome_crashpad_handler, ShipIt).
-                if resolved.hasPrefix(resolvedFrameworksPrefix),
-                   !resolved.contains(".app/Contents/MacOS/"),
+                guard resolved.hasPrefix(resolvedContentsPrefix) else { continue }
+                let relativeInsideContents = String(resolved.dropFirst(resolvedContentsPrefix.count))
+
+                // Detect standalone Mach-O executables anywhere inside Contents/ (e.g. Phoenix's discord_media,
+                // updater_bootstrap, Contents/Helpers/*, secondary Contents/MacOS/*, chrome_crashpad_handler, ShipIt),
+                // excluding the root main executable and nested .app main executables (signed with their enclosing bundle).
+                if resolved != rootMainExecutableResolved,
+                   !relativeInsideContents.contains(".app/Contents/MacOS/"),
                    fileManager.isExecutableFile(atPath: url.path),
-                   !isMainFrameworkBinary(url),
+                   !isMainFrameworkBinary(relativePath: relativeInsideContents, fileName: url.lastPathComponent),
                    isMachOFile(url) {
                     if seenResolvedPaths.insert(resolved).inserted {
-                        nestedFrameworkExecutables.append(url)
+                        let insideFramework = relativeInsideContents.contains(".framework/")
+                        standaloneExecutables.append((url: url, insideFramework: insideFramework))
                     }
                 }
             }
@@ -619,7 +648,7 @@ enum SigningManager {
         }
 
         libraries.sort(by: deepestFirst)
-        nestedFrameworkExecutables.sort(by: deepestFirst)
+        standaloneExecutables.sort { deepestFirst($0.url, $1.url) }
         nestedBundles.sort { lhs, rhs in
             let lDepth = lhs.url.pathComponents.count
             let rDepth = rhs.url.pathComponents.count
@@ -641,24 +670,182 @@ enum SigningManager {
             try codesign(target: lib, identity: identity, entitlementsURL: nil, useHardenedRuntime: false)
         }
 
-        for helperBinary in nestedFrameworkExecutables {
-            try codesign(target: helperBinary, identity: identity, entitlementsURL: nil, useHardenedRuntime: true)
+        if !standaloneExecutables.isEmpty {
+            progress?("Signing helper binaries (\(standaloneExecutables.count))...")
+            for exe in standaloneExecutables {
+                // Non-framework standalone executables (e.g. Phoenix discord_media, updater_bootstrap) need Drover entitlements.
+                let exeEntitlements = exe.insideFramework ? nil : fullEntitlementsURL
+                try codesign(target: exe.url, identity: identity, entitlementsURL: exeEntitlements, useHardenedRuntime: true)
+            }
         }
 
-        progress?("Signing frameworks and helper apps (\(nestedBundles.count))...")
-        for bundle in nestedBundles {
-            if bundle.isApp {
-                let helperName = bundle.url.lastPathComponent.lowercased()
-                let entitlements = helperName.contains("(gpu)") ? gpuEntitlementsURL : fullEntitlementsURL
-                try codesign(target: bundle.url, identity: identity, entitlementsURL: entitlements, useHardenedRuntime: true)
-            } else {
-                // Sign Electron Framework.framework and sibling frameworks with the exact same identity so Team IDs match.
-                try codesign(target: bundle.url, identity: identity, entitlementsURL: nil, useHardenedRuntime: true)
+        if !nestedBundles.isEmpty {
+            progress?("Signing frameworks and helper apps (\(nestedBundles.count))...")
+            for bundle in nestedBundles {
+                if bundle.isApp {
+                    let helperName = bundle.url.lastPathComponent.lowercased()
+                    let bundleEntitlements = helperName.contains("(gpu)") ? gpuEntitlementsURL : fullEntitlementsURL
+                    try codesign(target: bundle.url, identity: identity, entitlementsURL: bundleEntitlements, useHardenedRuntime: true)
+                } else {
+                    // Sign Electron Framework.framework and sibling frameworks with the exact same identity so Team IDs match.
+                    try codesign(target: bundle.url, identity: identity, entitlementsURL: nil, useHardenedRuntime: true)
+                }
             }
         }
 
         progress?("Signing main Discord bundle...")
         try codesign(target: application, identity: identity, entitlementsURL: fullEntitlementsURL, useHardenedRuntime: true)
+    }
+
+    /// Scans `UserData/<profileKey>/` for downloaded Mach-O executables or nested `.app` bundles (such as in-app
+    /// Phoenix updates, `discord_media`, or `updater_bootstrap`) and signs any that do not yet carry Drover's
+    /// dyld-injection entitlements (or all of them when the signing identity changes).
+    static func resignDownloadedBinariesIfNeeded(
+        in userDataDirectory: URL,
+        identity: SigningIdentity,
+        entitlementsURL: URL,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) throws {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: userDataDirectory.path) else {
+            return
+        }
+
+        let signingStampURL = userDataDirectory.appendingPathComponent(".drover-signing-id")
+        let previousStamp = try? String(contentsOf: signingStampURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let forceResignAll = (previousStamp != identity.hash)
+
+        let skippedDirectoryNames: Set<String> = [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnCache",
+            "DawnWebGPUCache",
+            "DawnGraphiteCache",
+            "GrShaderCache",
+            "ShaderCache",
+            "IndexedDB",
+            "Local Storage",
+            "Session Storage",
+            "Service Worker",
+            "blob_storage",
+            "WebStorage",
+            "shared_proto_db",
+            "Crashpad"
+        ]
+
+        let resolvedRootPrefix = userDataDirectory.resolvingSymlinksInPath().path + "/"
+        let libraryExtensions: Set<String> = ["dylib", "so", "node"]
+        var nestedApps: [URL] = []
+        var standaloneExecutables: [URL] = []
+        var seenResolved = Set<String>()
+
+        let resourceKeys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
+        if let walker = fileManager.enumerator(at: userDataDirectory, includingPropertiesForKeys: Array(resourceKeys)) {
+            for case let url as URL in walker {
+                guard let values = try? url.resourceValues(forKeys: resourceKeys),
+                      values.isSymbolicLink != true else {
+                    continue
+                }
+
+                let resolved = url.resolvingSymlinksInPath().path
+                guard resolved.hasPrefix(resolvedRootPrefix) else { continue }
+                let relative = String(resolved.dropFirst(resolvedRootPrefix.count))
+
+                if values.isDirectory == true {
+                    if skippedDirectoryNames.contains(url.lastPathComponent) {
+                        walker.skipDescendants()
+                        continue
+                    }
+                    if url.pathExtension.lowercased() == "app" {
+                        if seenResolved.insert(resolved).inserted {
+                            nestedApps.append(url)
+                        }
+                        // resignApplicationInsideOut handles the entire nested .app bundle cleanly.
+                        walker.skipDescendants()
+                    }
+                    continue
+                }
+
+                guard values.isRegularFile == true else { continue }
+                let ext = url.pathExtension.lowercased()
+                if libraryExtensions.contains(ext) {
+                    continue
+                }
+                if relative.contains(".app/") || relative.contains(".framework/") {
+                    continue
+                }
+                if fileManager.isExecutableFile(atPath: url.path),
+                   isMachOFile(url),
+                   seenResolved.insert(resolved).inserted {
+                    standaloneExecutables.append(url)
+                }
+            }
+        }
+
+        let entitlementsDir = entitlementsURL.deletingLastPathComponent()
+        var resignedCount = 0
+
+        for appURL in nestedApps {
+            let mainExeName = readInfoPlist(of: appURL)?["CFBundleExecutable"] as? String
+            let mainExeURL = mainExeName.map {
+                appURL.appendingPathComponent("Contents/MacOS", isDirectory: true).appendingPathComponent($0)
+            }
+            let alreadySigned = !forceResignAll && (mainExeURL.map { binaryContainsDroverEntitlement($0) } ?? false)
+            if !alreadySigned {
+                resignedCount += 1
+                progress?("Signing downloaded \(appURL.lastPathComponent)...")
+                clearQuarantine(from: appURL)
+                try resignApplicationInsideOut(
+                    appURL,
+                    identity: identity,
+                    entitlementsDirectory: entitlementsDir,
+                    progress: nil
+                )
+            }
+        }
+
+        for exeURL in standaloneExecutables {
+            let alreadySigned = !forceResignAll && binaryContainsDroverEntitlement(exeURL)
+            if !alreadySigned {
+                resignedCount += 1
+                progress?("Signing downloaded \(exeURL.lastPathComponent)...")
+                clearQuarantine(from: exeURL)
+                try codesign(
+                    target: exeURL,
+                    identity: identity,
+                    entitlementsURL: entitlementsURL,
+                    useHardenedRuntime: true
+                )
+            }
+        }
+
+        if resignedCount > 0 || previousStamp != identity.hash {
+            try? identity.hash.write(to: signingStampURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    static func binaryContainsDroverEntitlement(_ fileURL: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return false
+        }
+        defer { try? handle.close() }
+
+        let maxTailBytes: UInt64 = 2 * 1024 * 1024
+        guard let fileSize = try? handle.seekToEnd() else {
+            return false
+        }
+        let offset: UInt64 = fileSize > maxTailBytes ? (fileSize - maxTailBytes) : 0
+        do {
+            try handle.seek(toOffset: offset)
+        } catch {
+            return false
+        }
+        guard let tailData = try? handle.readToEnd(), !tailData.isEmpty else {
+            return false
+        }
+        return tailData.range(of: dyldEntitlementNeedle) != nil
     }
 
     private static func codesign(
@@ -723,10 +910,12 @@ enum SigningManager {
         let attrs = try? FileManager.default.attributesOfItem(atPath: executableURL.path)
         let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let shimHash = try sha256Hex(of: bundledShim)
+        let engine = DiscordClientEngine.detect(in: sourceApplication).rawValue
 
         return [
             markerSchemaVersion,
             sourceApplication.standardizedFileURL.path,
+            engine,
             shortVersion,
             build,
             String(format: "%.3f", mtime),
@@ -737,9 +926,8 @@ enum SigningManager {
 
     // MARK: - Mach-O Inspection Helpers
 
-    private static func isMainFrameworkBinary(_ fileURL: URL) -> Bool {
-        let components = fileURL.pathComponents
-        let fileName = fileURL.lastPathComponent
+    private static func isMainFrameworkBinary(relativePath: String, fileName: String) -> Bool {
+        let components = relativePath.split(separator: "/").map(String.init)
         guard let fwIndex = components.lastIndex(where: { $0.hasSuffix(".framework") }) else {
             return false
         }

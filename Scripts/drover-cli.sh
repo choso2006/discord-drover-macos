@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SUPPORT_DIR="${DROVER_CONFIG_DIR:-$HOME/Library/Application Support/Discord Drover}"
 CHANNEL="stable"
+CUSTOM_APP=""
 RAW_PROXY=""
 PACKET_ARG=""
 SHIM_PATH=""
@@ -18,8 +19,9 @@ usage() {
 Usage: Scripts/drover-cli.sh [options]
 
 CLI launcher for Discord Drover on macOS (Direct, HTTP, or SOCKS5 mode).
-Leaves stock Discord in /Applications untouched and runs a managed signed copy
-under ~/Library/Application Support/Discord Drover/Managed/.
+Supports Discord Stable, Canary, PTB, Development, Phoenix (native Rust/GPUI),
+and any custom Discord .app bundle via --app. Leaves stock apps untouched and
+runs a managed signed copy under ~/Library/Application Support/Discord Drover/Managed/.
 
 Options:
   --proxy <url>        Proxy URL or "direct" (default: direct)
@@ -29,12 +31,13 @@ Options:
                          --proxy http://user:pass@127.0.0.1:8080
                          --proxy socks5://127.0.0.1:1080
                          --proxy socks5://user:pass@127.0.0.1:1080
-  --channel <name>     Discord channel: stable (default), canary, or ptb
+  --channel <name>     Discord channel: stable (default), canary, ptb, development, or phoenix
+  --app <path>         Path to any Discord .app bundle (overrides --channel)
   --packet <path|none> Path to custom drover-packet.bin, or "none" to disable
   --shim <path>        Explicit path to libdrover.dylib
   --identity <id>      Codesign identity hash/name, or "-" for ad-hoc
   --debug              Enable DROVER_DEBUG=1 lifecycle logging
-  --disable-gpu        Launch Discord with --disable-gpu (blank window workaround)
+  --disable-gpu        Launch Electron Discord with --disable-gpu (blank window workaround)
   --rebuild            Force rebuilding the managed Discord copy
   --foreground         Stay attached to Discord instead of launching in background
   -h, --help           Show this help message
@@ -49,6 +52,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --channel)
             CHANNEL="${2:?Missing value for --channel}"
+            shift 2
+            ;;
+        --app)
+            CUSTOM_APP="${2:?Missing value for --app}"
             shift 2
             ;;
         --packet)
@@ -90,40 +97,83 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-case "$CHANNEL" in
-    stable|Stable|discord|Discord)
-        CHANNEL_KEY="Discord"
-        APP_NAME="Discord.app"
-        EXEC_NAME="Discord"
-        ;;
-    canary|Canary)
-        CHANNEL_KEY="DiscordCanary"
-        APP_NAME="Discord Canary.app"
-        EXEC_NAME="Discord Canary"
-        ;;
-    ptb|PTB)
-        CHANNEL_KEY="DiscordPTB"
-        APP_NAME="Discord PTB.app"
-        EXEC_NAME="Discord PTB"
-        ;;
-    *)
-        echo "Unsupported channel '$CHANNEL'. Use stable, canary, or ptb." >&2
-        exit 2
-        ;;
-esac
-
-# Locate stock Discord installation
-SOURCE_APP=""
-for candidate in "/Applications/$APP_NAME" "$HOME/Applications/$APP_NAME"; do
-    if [[ -d "$candidate" ]]; then
-        SOURCE_APP="$candidate"
-        break
+sanitize_profile_key() {
+    local raw_name="$1"
+    local no_spaces cleaned
+    no_spaces="${raw_name// /}"
+    cleaned="$(printf '%s' "$no_spaces" | LC_ALL=C sed 's/[^A-Za-z0-9_-]/-/g; s/^[-._]*//; s/[-._]*$//')"
+    if [[ -z "$cleaned" ]]; then
+        printf 'Discord'
+    else
+        printf '%s' "$cleaned"
     fi
-done
-if [[ -z "$SOURCE_APP" ]]; then
-    echo "Could not find $APP_NAME in /Applications or ~/Applications." >&2
-    echo "Install Discord from https://discord.com/download first." >&2
-    exit 1
+}
+
+SOURCE_APP=""
+if [[ -n "$CUSTOM_APP" ]]; then
+    # Strip trailing slashes so /Applications/Discord.app/ works cleanly
+    while [[ "$CUSTOM_APP" == */ && "$CUSTOM_APP" != "/" ]]; do
+        CUSTOM_APP="${CUSTOM_APP%/}"
+    done
+    if [[ ! -d "$CUSTOM_APP" || "$CUSTOM_APP" != *.app ]]; then
+        echo "Invalid --app path '$CUSTOM_APP'. Expected an existing .app bundle." >&2
+        exit 1
+    fi
+    SOURCE_APP="$(cd "$(dirname "$CUSTOM_APP")" && pwd)/$(basename "$CUSTOM_APP")"
+    APP_NAME="$(basename "$SOURCE_APP")"
+    EXEC_NAME="${APP_NAME%.app}"
+    CHANNEL_KEY="$(sanitize_profile_key "${APP_NAME%.app}")"
+else
+    CHANNEL_LOWER="$(printf '%s' "$CHANNEL" | tr '[:upper:]' '[:lower:]')"
+    case "$CHANNEL_LOWER" in
+        stable|discord)
+            CHANNEL_KEY="Discord"
+            APP_NAME="Discord.app"
+            EXEC_NAME="Discord"
+            ;;
+        canary)
+            CHANNEL_KEY="DiscordCanary"
+            APP_NAME="Discord Canary.app"
+            EXEC_NAME="Discord Canary"
+            ;;
+        ptb)
+            CHANNEL_KEY="DiscordPTB"
+            APP_NAME="Discord PTB.app"
+            EXEC_NAME="Discord PTB"
+            ;;
+        development|dev)
+            CHANNEL_KEY="DiscordDevelopment"
+            APP_NAME="Discord Development.app"
+            EXEC_NAME="Discord Development"
+            ;;
+        phoenix)
+            CHANNEL_KEY="DiscordPhoenix"
+            APP_NAME="Discord Phoenix.app"
+            EXEC_NAME="Discord Phoenix"
+            ;;
+        *)
+            echo "Unsupported channel '$CHANNEL'. Use stable, canary, ptb, development, or phoenix (or pass --app)." >&2
+            exit 2
+            ;;
+    esac
+
+    for candidate in "/Applications/$APP_NAME" "$HOME/Applications/$APP_NAME"; do
+        if [[ -d "$candidate" ]]; then
+            SOURCE_APP="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$SOURCE_APP" ]]; then
+        echo "Could not find $APP_NAME in /Applications or ~/Applications." >&2
+        echo "Install Discord from https://discord.com/download or pass --app /path/to/App.app." >&2
+        exit 1
+    fi
+fi
+
+# Detect Electron vs Phoenix / Native client engine
+ENGINE="phoenix"
+if [[ -d "$SOURCE_APP/Contents/Frameworks/Electron Framework.framework" ]]; then
+    ENGINE="electron"
 fi
 
 # Locate libdrover.dylib
@@ -161,7 +211,7 @@ url_encode() {
     done
 }
 
-# Parse proxy URL (Direct, HTTP, SOCKS5; handles IPv6 [::1]:port and passwords with : or @)
+# Parse proxy URL (Direct, HTTP, SOCKS5; handles IPv6 [::1]:port and passwords with :, /, or @)
 PROXY_MODE="direct"
 PROXY_SCHEME=""
 PROXY_HOST=""
@@ -428,6 +478,148 @@ is_main_framework_binary() {
     [[ "$file_name" == "$fw_name" ]]
 }
 
+resign_bundle_inside_out() {
+    local app_bundle="$1"
+    local main_exec_name="$2"
+    local main_exec_path="$app_bundle/Contents/MacOS/$main_exec_name"
+
+    xattr -cr "$app_bundle" 2>/dev/null || true
+
+    # 1. All loose non-symlink native libraries across ALL of Contents/
+    while IFS= read -r lib; do
+        [[ -n "$lib" ]] || continue
+        sign_target "$lib" 0 ""
+    done < <(
+        find "$app_bundle/Contents" -type f ! -type l \( -name "*.dylib" -o -name "*.so" -o -name "*.node" \) \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    # 2. All standalone Mach-O helper executables across ALL of Contents/
+    while IFS= read -r helper_bin; do
+        [[ -n "$helper_bin" ]] || continue
+        if [[ "$helper_bin" == "$main_exec_path" ]]; then
+            continue
+        fi
+        local rel="${helper_bin#"$app_bundle/Contents/"}"
+        if [[ "$rel" == *".app/Contents/MacOS/"* ]]; then
+            continue
+        fi
+        if is_main_framework_binary "$helper_bin"; then
+            continue
+        fi
+        if file -b "$helper_bin" | grep -q "Mach-O"; then
+            if [[ "$helper_bin" == *".framework/"* ]]; then
+                sign_target "$helper_bin" 1 ""
+            else
+                sign_target "$helper_bin" 1 "$ENTITLEMENTS_FULL"
+            fi
+        fi
+    done < <(
+        find "$app_bundle/Contents" -type f ! -type l -perm +111 \
+            ! -name "*.dylib" ! -name "*.so" ! -name "*.node" \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    # 3. All nested .framework and .app bundles across ALL of Contents/ in one deepest-first pass
+    while IFS= read -r bundle_path; do
+        [[ -n "$bundle_path" ]] || continue
+        case "$bundle_path" in
+            *.framework)
+                sign_target "$bundle_path" 1 ""
+                ;;
+            *.app)
+                local helper_lower
+                helper_lower="$(printf '%s' "${bundle_path##*/}" | tr '[:upper:]' '[:lower:]')"
+                if [[ "$helper_lower" == *"(gpu)"* ]]; then
+                    sign_target "$bundle_path" 1 "$ENTITLEMENTS_GPU"
+                else
+                    sign_target "$bundle_path" 1 "$ENTITLEMENTS_FULL"
+                fi
+                ;;
+        esac
+    done < <(
+        find "$app_bundle/Contents" -type d \( -name "*.framework" -o -name "*.app" \) \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    # 4. Main .app bundle last
+    sign_target "$app_bundle" 1 "$ENTITLEMENTS_FULL"
+}
+
+has_drover_entitlement() {
+    local target="$1"
+    if [[ "$SIGNING_IDENTITY" != "-" ]]; then
+        local info
+        info="$(codesign -dv "$target" 2>&1 || true)"
+        if printf '%s\n' "$info" | grep -Fq "Signature=adhoc"; then
+            return 1
+        fi
+    fi
+    codesign -d --entitlements - --xml "$target" 2>/dev/null \
+        | grep -aFq "<key>com.apple.security.cs.allow-dyld-environment-variables</key>"
+}
+
+resign_downloaded_binaries_in_userdata() {
+    local userdata_dir="$1"
+    [[ -d "$userdata_dir" ]] || return 0
+
+    local stamp_file="$userdata_dir/.drover-signing-id"
+    local prev_identity
+    prev_identity="$(cat "$stamp_file" 2>/dev/null || true)"
+    local force_resign=0
+    if [[ "$prev_identity" != "$SIGNING_IDENTITY" ]]; then
+        force_resign=1
+    fi
+
+    # Prune large Chromium cache/storage dirs so real profiles with 10k+ files stay fast
+    local prune_cache=(
+        \(
+        -name "Cache" -o -name "Code Cache" -o -name "GPUCache"
+        -o -name "DawnCache" -o -name "DawnWebGPUCache" -o -name "DawnGraphiteCache"
+        -o -name "GrShaderCache" -o -name "ShaderCache" -o -name "IndexedDB"
+        -o -name "Local Storage" -o -name "Session Storage" -o -name "Service Worker"
+        -o -name "blob_storage" -o -name "WebStorage" -o -name "shared_proto_db"
+        -o -name "Crashpad"
+        \)
+    )
+
+    # Re-sign any top-level downloaded .app bundles (pruning so nested helper .apps are not signed twice)
+    while IFS= read -r dl_app; do
+        [[ -n "$dl_app" ]] || continue
+        if [[ "$force_resign" -eq 0 ]] && has_drover_entitlement "$dl_app"; then
+            continue
+        fi
+        local dl_exec
+        dl_exec="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dl_app/Contents/Info.plist" 2>/dev/null || basename "${dl_app%.app}")"
+        echo "Re-signing downloaded app bundle in UserData: $dl_app"
+        resign_bundle_inside_out "$dl_app" "$dl_exec"
+    done < <(
+        find "$userdata_dir" \
+            \( -type d "${prune_cache[@]}" -prune \) -o \
+            \( -type d -name "*.app" -prune -print \)
+    )
+
+    # Re-sign any standalone downloaded Mach-O executables outside .app bundles (e.g. phoenix-*/Discord, discord_media, updater_bootstrap)
+    while IFS= read -r dl_bin; do
+        [[ -n "$dl_bin" ]] || continue
+        if file -b "$dl_bin" | grep -q "Mach-O"; then
+            if [[ "$force_resign" -eq 0 ]] && has_drover_entitlement "$dl_bin"; then
+                continue
+            fi
+            echo "Re-signing downloaded binary in UserData: $dl_bin"
+            xattr -dr com.apple.quarantine "$dl_bin" 2>/dev/null || true
+            sign_target "$dl_bin" 1 "$ENTITLEMENTS_FULL"
+        fi
+    done < <(
+        find "$userdata_dir" \
+            \( -type d \( -name "*.app" -o "${prune_cache[@]}" \) -prune \) -o \
+            \( -type f ! -type l -perm +111 ! -name "*.dylib" ! -name "*.so" ! -name "*.node" -print \) \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    printf '%s' "$SIGNING_IDENTITY" > "$stamp_file"
+}
+
 sign_target "$INSTALLED_SHIM" 0 ""
 
 # Read actual CFBundleExecutable from Info.plist (fallback to channel default)
@@ -442,60 +634,15 @@ MARKER_FILE="$SUPPORT_DIR/Managed/$APP_NAME.drover-marker"
 SRC_SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
 SRC_BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
 SRC_MTIME="$(stat -f '%m' "$SOURCE_APP/Contents/MacOS/$EXEC_NAME" 2>/dev/null || echo 0)"
-EXPECTED_MARKER="drover-cli-v1|${SOURCE_APP}|${SRC_SHORT_VER}|${SRC_BUILD_VER}|${SRC_MTIME}|${SIGNING_IDENTITY}|${SHIM_HASH}"
+EXPECTED_MARKER="drover-cli-v2|${SOURCE_APP}|${SRC_SHORT_VER}|${SRC_BUILD_VER}|${SRC_MTIME}|${SIGNING_IDENTITY}|${SHIM_HASH}"
 CURRENT_MARKER="$(cat "$MARKER_FILE" 2>/dev/null || true)"
 
 if [[ "$FORCE_REBUILD" -eq 1 || "$CURRENT_MARKER" != "$EXPECTED_MARKER" || ! -x "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" ]]; then
-    echo "Preparing managed copy of $APP_NAME (signing identity: $SIGNING_IDENTITY)..."
+    echo "Preparing managed copy of $APP_NAME ($ENGINE, signing identity: $SIGNING_IDENTITY)..."
     rm -f "$MARKER_FILE"
     rm -rf "$MANAGED_APP"
     ditto "$SOURCE_APP" "$MANAGED_APP"
-    xattr -cr "$MANAGED_APP" 2>/dev/null || true
-
-    while IFS= read -r lib; do
-        [[ -n "$lib" ]] || continue
-        sign_target "$lib" 0 ""
-    done < <(
-        find "$MANAGED_APP/Contents" -type f ! -type l \( -name "*.dylib" -o -name "*.so" -o -name "*.node" \) \
-            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
-    )
-
-    while IFS= read -r helper_bin; do
-        [[ -n "$helper_bin" ]] || continue
-        if is_main_framework_binary "$helper_bin"; then
-            continue
-        fi
-        if file -b "$helper_bin" | grep -q "Mach-O"; then
-            sign_target "$helper_bin" 1 ""
-        fi
-    done < <(
-        find "$MANAGED_APP/Contents/Frameworks" -type f ! -type l -perm +111 \
-            ! -name "*.dylib" ! -name "*.so" ! -name "*.node" \
-            ! -path "*.app/Contents/MacOS/*" \
-            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
-    )
-
-    while IFS= read -r bundle_path; do
-        [[ -n "$bundle_path" ]] || continue
-        case "$bundle_path" in
-            *.framework)
-                sign_target "$bundle_path" 1 ""
-                ;;
-            *.app)
-                helper_lower="$(printf '%s' "${bundle_path##*/}" | tr '[:upper:]' '[:lower:]')"
-                if [[ "$helper_lower" == *"(gpu)"* ]]; then
-                    sign_target "$bundle_path" 1 "$ENTITLEMENTS_GPU"
-                else
-                    sign_target "$bundle_path" 1 "$ENTITLEMENTS_FULL"
-                fi
-                ;;
-        esac
-    done < <(
-        find "$MANAGED_APP/Contents/Frameworks" -type d \( -name "*.framework" -o -name "*.app" \) \
-            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
-    )
-
-    sign_target "$MANAGED_APP" 1 "$ENTITLEMENTS_FULL"
+    resign_bundle_inside_out "$MANAGED_APP" "$EXEC_NAME"
     printf '%s' "$EXPECTED_MARKER" > "$MARKER_FILE"
 fi
 
@@ -503,6 +650,8 @@ xattr -dr com.apple.quarantine "$MANAGED_APP" 2>/dev/null || true
 
 USER_DATA_DIR="$SUPPORT_DIR/UserData/$CHANNEL_KEY"
 LAUNCH_LOG="$SUPPORT_DIR/discord-launch.log"
+
+resign_downloaded_binaries_in_userdata "$USER_DATA_DIR"
 
 ENV_CMD=(env)
 
@@ -518,7 +667,7 @@ else
     ENV_CMD+=(-u DROVER_DEBUG)
 fi
 
-DISCORD_ARGS=("--user-data-dir=$USER_DATA_DIR")
+DISCORD_ARGS=()
 if [[ "$PROXY_MODE" == "direct" ]]; then
     ENV_CMD+=(-u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY)
 else
@@ -529,20 +678,29 @@ else
         "HTTP_PROXY=$ENV_PROXY_URL"
         "HTTPS_PROXY=$ENV_PROXY_URL"
     )
-    DISCORD_ARGS+=("$CHROME_PROXY_ARG")
+    if [[ "$ENGINE" == "electron" ]]; then
+        DISCORD_ARGS+=("$CHROME_PROXY_ARG")
+    fi
+fi
+
+if [[ "$ENGINE" == "electron" ]]; then
+    DISCORD_ARGS=("--user-data-dir=$USER_DATA_DIR" ${DISCORD_ARGS[@]+"${DISCORD_ARGS[@]}"})
+    if [[ "$DISABLE_GPU" -eq 1 ]]; then
+        DISCORD_ARGS+=(--disable-gpu)
+    fi
 fi
 
 ENV_CMD+=(
     "DYLD_INSERT_LIBRARIES=$INSTALLED_SHIM"
     "DROVER_CONFIG_DIR=$SUPPORT_DIR"
     "DISCORD_USER_DATA_DIR=$USER_DATA_DIR"
+    "DROVER_MANAGED_ROOT=$MANAGED_APP"
+    "DROVER_SIGNING_IDENTITY=$SIGNING_IDENTITY"
+    "DROVER_ENTITLEMENTS_PATH=$ENTITLEMENTS_FULL"
 )
 
-if [[ "$DISABLE_GPU" -eq 1 ]]; then
-    DISCORD_ARGS+=(--disable-gpu)
-fi
-
 echo "Launching $APP_NAME via Drover CLI..."
+echo "  Engine:     $ENGINE"
 echo "  Mode:       $PROXY_MODE"
 echo "  Managed:    $MANAGED_APP"
 echo "  User data:  $USER_DATA_DIR"
@@ -550,10 +708,10 @@ echo "  Log file:   $LAUNCH_LOG"
 
 if [[ "$FOREGROUND" -eq 1 ]]; then
     exec "${ENV_CMD[@]}" \
-        "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" "${DISCORD_ARGS[@]}"
+        "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" ${DISCORD_ARGS[@]+"${DISCORD_ARGS[@]}"}
 else
     "${ENV_CMD[@]}" \
-        "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" "${DISCORD_ARGS[@]}" > "$LAUNCH_LOG" 2>&1 &
+        "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" ${DISCORD_ARGS[@]+"${DISCORD_ARGS[@]}"} > "$LAUNCH_LOG" 2>&1 &
     PID=$!
     echo "Started Discord (PID $PID)."
 fi

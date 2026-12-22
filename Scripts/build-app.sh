@@ -47,6 +47,9 @@ if [[ "$UNIVERSAL" == "1" ]]; then
                 -mmacosx-version-min=13.0 \
                 -I"$ROOT/Sources/DroverShim/include" \
                 -install_name "@rpath/libdrover.dylib" \
+                -framework CoreFoundation \
+                -framework CFNetwork \
+                -framework SystemConfiguration \
                 -o "$TEMP_SHIM" \
                 "$ROOT/Sources/DroverShim/DroverShim.c"
         fi

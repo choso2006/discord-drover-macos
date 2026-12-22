@@ -134,38 +134,79 @@ struct ContentView: View {
 
     private var mainSettingsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 10) {
-                Text("Discord App")
-                    .font(.headline)
-                    .frame(width: 110, alignment: .leading)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text("Discord App")
+                        .font(.headline)
+                        .frame(width: 110, alignment: .leading)
 
-                if controller.applications.isEmpty {
-                    HStack(spacing: 8) {
-                        Text("Discord not found in /Applications")
-                            .foregroundStyle(.secondary)
-                        Link("Download Discord", destination: URL(string: "https://discord.com/download")!)
-                            .font(.callout)
-                    }
-                } else {
-                    Picker("", selection: $controller.selectedApplicationPath) {
-                        ForEach(controller.applications) { app in
-                            Text(app.displayLabel(disambiguateLocation: controller.hasDuplicateAppNames))
-                                .tag(app.path)
+                    if controller.applications.isEmpty {
+                        HStack(spacing: 8) {
+                            Text("Discord not found")
+                                .foregroundStyle(.secondary)
+                            Link("Download Discord", destination: URL(string: "https://discord.com/download")!)
+                                .font(.callout)
                         }
+                    } else {
+                        Picker("", selection: $controller.selectedApplicationPath) {
+                            ForEach(controller.applications) { app in
+                                Text(app.displayLabel(disambiguateLocation: controller.hasDuplicateAppNames))
+                                    .tag(app.path)
+                            }
+                        }
+                        .labelsHidden()
+                        .disabled(controller.busy)
                     }
-                    .labelsHidden()
+
+                    Spacer(minLength: 0)
+
+                    Button("Choose App...") {
+                        controller.chooseCustomApplication()
+                    }
+                    .controlSize(.small)
+                    .help("Pick any Discord, Phoenix, Canary, PTB, Development, or custom .app bundle")
+                    .disabled(controller.busy)
+
+                    Button {
+                        controller.refreshApplications()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .help("Rescan /Applications and ~/Applications for Discord apps")
                     .disabled(controller.busy)
                 }
 
-                Spacer(minLength: 0)
+                if let selectedApp = controller.selectedApplication {
+                    HStack(spacing: 8) {
+                        Spacer()
+                            .frame(width: 110)
 
-                Button {
-                    controller.refreshApplications()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                        Text(selectedApp.engine.displayName)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(
+                                (selectedApp.engine == .phoenixOrNative ? Color.accentColor : Color.secondary)
+                                    .opacity(0.14),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(
+                                selectedApp.engine == .phoenixOrNative ? Color.accentColor : Color.secondary
+                            )
+
+                        if selectedApp.isCustom {
+                            Button("Remove Custom") {
+                                controller.removeSelectedCustomApplication()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .disabled(controller.busy)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
                 }
-                .help("Rescan /Applications and ~/Applications for Discord")
-                .disabled(controller.busy)
             }
 
             Divider()
@@ -555,7 +596,13 @@ struct ContentView: View {
                         "Disable GPU acceleration (only if Discord shows a blank window)",
                         isOn: $controller.disableGPU
                     )
-                    .disabled(controller.busy)
+                    .disabled(controller.busy || controller.selectedApplication?.engine == .phoenixOrNative)
+
+                    if controller.selectedApplication?.engine == .phoenixOrNative {
+                        Text("Applies to Electron Discord apps only (not passed to Phoenix / Native builds).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     Toggle(
                         "Enable diagnostic lifecycle logging (DROVER_DEBUG=1)",
