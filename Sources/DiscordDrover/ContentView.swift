@@ -79,22 +79,7 @@ struct ContentView: View {
     // MARK: - Header
 
     private var headerSection: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor, Color.accentColor.opacity(0.72)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 44, height: 44)
-                Image(systemName: "waveform")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
+        HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Discord Drover")
                     .font(.title2.bold())
@@ -176,10 +161,8 @@ struct ContentView: View {
                     .help("Pick any Discord, Phoenix, Canary, PTB, Development, or custom .app bundle")
                     .disabled(controller.busy)
 
-                    Button {
+                    Button("Refresh") {
                         controller.refreshApplications()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
                     }
                     .controlSize(.small)
                     .help("Rescan /Applications and ~/Applications for Discord apps")
@@ -238,19 +221,14 @@ struct ContentView: View {
             }
 
             if controller.mode == .direct {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                        .padding(.top, 1)
-                    Text(
-                        controller.packetEnabled
-                            ? "Direct mode handles Discord voice traffic with the built-in UDP prelude. No proxy needed."
-                            : "Direct mode will run with minimal UDP prelude (optional packet is currently disabled in Advanced)."
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+                Text(
+                    controller.packetEnabled
+                        ? "Direct mode handles Discord voice traffic with the built-in UDP prelude. No proxy needed."
+                        : "Direct mode will run with minimal UDP prelude (optional packet is currently disabled in Advanced)."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
@@ -337,17 +315,13 @@ struct ContentView: View {
 
     private func runningDiscordBanner(for action: PendingDiscordAction) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(controller.runningDiscordName) is currently running")
-                        .font(.headline)
-                    Text("Close \(controller.runningDiscordName) first so Drover can safely update the application bundle.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(controller.runningDiscordName) is currently running")
+                    .font(.headline)
+                Text("Close \(controller.runningDiscordName) first so Drover can safely update the application bundle.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {
@@ -374,20 +348,16 @@ struct ContentView: View {
 
     private var certificateNeededBanner: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "key.fill")
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("One-Time Signing Certificate Needed")
-                        .font(.headline)
-                    Text(
-                        "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate for patched Discord apps. " +
-                        "Create a local certificate in one click (no Xcode needed), or use a free Apple Development certificate."
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("One-Time Signing Certificate Needed")
+                    .font(.headline)
+                Text(
+                    "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate for patched Discord apps. " +
+                    "Create a local certificate in one click (no Xcode needed), or use a free Apple Development certificate."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 10) {
@@ -436,27 +406,12 @@ struct ContentView: View {
             }
         }()
 
-        let iconName: String = {
-            switch controller.statusKind {
-            case .neutral: return "info.circle"
-            case .success: return "checkmark.circle.fill"
-            case .warning: return "exclamationmark.triangle.fill"
-            case .error: return "xmark.circle.fill"
-            }
-        }()
-
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: iconName)
-                    .foregroundStyle(color)
-                    .padding(.top, 1)
-                Text(controller.status)
-                    .font(.callout)
-                    .foregroundStyle(controller.statusKind == .error ? Color.red : Color.primary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
+            Text(controller.status)
+                .font(.callout)
+                .foregroundStyle(controller.statusKind == .error ? Color.red : Color.primary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
 
             if controller.statusKind == .error {
                 HStack(spacing: 10) {
@@ -499,13 +454,8 @@ struct ContentView: View {
             .disabled(controller.busy || !controller.installState.isInstalled)
 
             if controller.installState.isInstalled {
-                Button {
+                Button("Open Discord") {
                     controller.openDiscord()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "play.fill")
-                        Text("Open Discord")
-                    }
                 }
                 .controlSize(.large)
                 .disabled(controller.busy || controller.selectedApplicationPath.isEmpty)
@@ -601,10 +551,8 @@ struct ContentView: View {
                         }
                         .disabled(controller.busy)
 
-                        Button {
+                        Button("Refresh") {
                             controller.refreshSigningIdentities()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
                         }
                         .controlSize(.small)
                         .help("Rescan Keychain code-signing certificates")
@@ -644,10 +592,8 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
-                        Button {
+                        Button("Open Debug Log") {
                             controller.openDebugLog()
-                        } label: {
-                            Label("Open Debug Log", systemImage: "doc.text")
                         }
                         .controlSize(.small)
                         .disabled(controller.busy || !controller.hasDebugLog)
@@ -662,27 +608,21 @@ struct ContentView: View {
                         .font(.subheadline.weight(.semibold))
 
                     HStack(spacing: 8) {
-                        Button {
+                        Button("Open Support Folder") {
                             controller.openSupportFolder()
-                        } label: {
-                            Label("Open Support Folder", systemImage: "folder")
                         }
                         .controlSize(.small)
                         .disabled(controller.busy)
 
-                        Button {
+                        Button("Copy Diagnostics") {
                             controller.copyDiagnostics()
-                        } label: {
-                            Label("Copy Diagnostics", systemImage: "doc.on.doc")
                         }
                         .controlSize(.small)
                         .disabled(controller.busy)
 
                         if controller.installState.isInstalled {
-                            Button {
+                            Button("Force Reinstall") {
                                 controller.installOrUpdate(forceReinstall: true)
-                            } label: {
-                                Label("Force Reinstall", systemImage: "arrow.clockwise")
                             }
                             .controlSize(.small)
                             .disabled(controller.busy)
@@ -690,10 +630,8 @@ struct ContentView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Button(role: .destructive) {
+                        Button("Reset Separate Profile...", role: .destructive) {
                             confirmResetProfile = true
-                        } label: {
-                            Label("Reset Separate Profile...", systemImage: "arrow.counterclockwise")
                         }
                         .controlSize(.small)
                         .disabled(controller.busy || !controller.hasSeparateProfile)
@@ -702,7 +640,7 @@ struct ContentView: View {
             }
             .padding(.top, 10)
         } label: {
-            Label("Advanced & Troubleshooting", systemImage: "gearshape")
+            Text("Advanced & Troubleshooting")
                 .font(.headline)
         }
         .padding(14)
@@ -722,14 +660,8 @@ private struct CertificateGuideSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: "checkmark.shield.fill")
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-                Text("Code-Signing Certificate Options")
-                    .font(.title3.bold())
-                Spacer()
-            }
+            Text("Code-Signing Certificate Options")
+                .font(.title3.bold())
 
             Text(
                 "When Discord Drover installs into your Discord app, it saves an instant APFS backup of the unmodified app and re-signs the patched bundle. " +

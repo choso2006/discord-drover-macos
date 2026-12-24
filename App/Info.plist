@@ -8,8 +8,6 @@
     <string>Discord Drover</string>
     <key>CFBundleExecutable</key>
     <string>DiscordDrover</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.discorddrover.macos</string>
     <key>CFBundleInfoDictionaryVersion</key>

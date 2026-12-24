@@ -38,7 +38,7 @@ jobs:
           swift --version
           clang --version
 
-      - name: Preflight check (Unix LF, Info.plist XML, AppIcon.icns, executable bits)
+      - name: Preflight check (Unix LF, Info.plist XML, executable bits)
         run: |
           python3 - <<'PY'
           import os, pathlib, plistlib, sys
@@ -52,17 +52,13 @@ jobs:
               sys.exit(1)
           plist_path = pathlib.Path("App/Info.plist")
           plist = plistlib.loads(plist_path.read_bytes())
-          if plist.get("CFBundleIconFile") != "AppIcon":
-              print("App/Info.plist missing CFBundleIconFile == 'AppIcon'", file=sys.stderr)
-              sys.exit(1)
-          icns_path = pathlib.Path("Resources/AppIcon.icns")
-          if not icns_path.exists() or not icns_path.read_bytes().startswith(b"icns"):
-              print("Resources/AppIcon.icns missing or invalid icns header", file=sys.stderr)
+          if not plist.get("CFBundleExecutable"):
+              print("App/Info.plist missing CFBundleExecutable", file=sys.stderr)
               sys.exit(1)
           cmd = pathlib.Path("Build and Open Discord Drover.command")
           if cmd.exists() and not os.access(cmd, os.X_OK):
               print("::warning title=Executable bit missing::Build and Open Discord Drover.command is not +x (run git update-index --chmod=+x before committing from Windows).")
-          print("Preflight passed: Unix LF line endings, valid App/Info.plist, and valid Resources/AppIcon.icns.")
+          print("Preflight passed: Unix LF line endings and valid App/Info.plist.")
           PY
 
       - name: Build universal app and run shim + launcher tests
