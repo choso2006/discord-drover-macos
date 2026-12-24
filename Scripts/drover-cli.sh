@@ -28,7 +28,7 @@ Saves an instant APFS backup before patching so uninstall restores stock Discord
 
 Actions:
   install              Install Drover into Discord or update settings (default)
-  uninstall            Restore stock Discord from backup (or _orig fallback)
+  uninstall            Restore stock Discord from backup (or re-sign _orig fallback)
   status               Show current install state, engine, and saved settings
 
 Options:
@@ -203,6 +203,11 @@ INSTALL_CONF="$SOURCE_APP/Contents/Resources/drover-install.conf"
 BACKUP_DIR="$SUPPORT_DIR/Backups"
 BACKUP_APP="$BACKUP_DIR/$CHANNEL_KEY.app"
 USER_DATA_DIR="$SUPPORT_DIR/UserData/$CHANNEL_KEY"
+ENTITLEMENTS_DIR="$SUPPORT_DIR/Entitlements"
+ENTITLEMENTS_FULL="$ENTITLEMENTS_DIR/drover-full.plist"
+ENTITLEMENTS_GPU="$ENTITLEMENTS_DIR/drover-gpu.plist"
+ENTITLEMENTS_RESTORE_FULL="$ENTITLEMENTS_DIR/drover-restore-full.plist"
+ENTITLEMENTS_RESTORE_GPU="$ENTITLEMENTS_DIR/drover-restore-gpu.plist"
 
 is_launcher_binary() {
     local target="$1"
@@ -229,6 +234,255 @@ check_target_not_running() {
         echo "$APP_NAME is currently running. Quit $APP_NAME first (Cmd+Q), then run this command again." >&2
         exit 1
     fi
+}
+
+identity_is_valid() {
+    local candidate="$1"
+    [[ -n "$candidate" ]] || return 1
+    if [[ "$candidate" == "-" ]]; then
+        return 0
+    fi
+    local identities line hash
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    while IFS= read -r line; do
+        [[ "$line" == *"CSSMERR"* || "$line" == *"REVOKED"* ]] && continue
+        [[ "$line" == *"\"" ]] || continue
+        hash="$(printf '%s\n' "$line" | awk '{print $2}')"
+        if [[ "$hash" == "$candidate" || "$line" == *"\"$candidate\"" ]]; then
+            return 0
+        fi
+    done <<< "$identities"
+    return 1
+}
+
+pick_signing_identity() {
+    local identities line hash prefix match
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    for prefix in \
+        "Apple Development:" \
+        "Developer ID Application:" \
+        "Apple Distribution:" \
+        "Discord Drover Local Signing"; do
+        while IFS= read -r line; do
+            [[ "$line" == *"CSSMERR"* || "$line" == *"REVOKED"* ]] && continue
+            [[ "$line" == *"\"" ]] || continue
+            match=0
+            if [[ "$prefix" == "Discord Drover Local Signing" ]]; then
+                [[ "$line" == *"\"Discord Drover Local Signing\"" ]] && match=1
+            else
+                [[ "$line" == *"\"$prefix"* ]] && match=1
+            fi
+            if [[ "$match" -eq 1 ]]; then
+                hash="$(printf '%s\n' "$line" | awk '{print $2}')"
+                if [[ "$hash" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+                    printf '%s' "$hash"
+                    return 0
+                fi
+            fi
+        done <<< "$identities"
+    done
+
+    local macos_major
+    macos_major="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || echo 15)"
+    if [[ "$macos_major" =~ ^[0-9]+$ ]] && (( 10#$macos_major >= 26 )); then
+        echo "Warning: No codesigning certificate found on macOS $macos_major." >&2
+        echo "macOS 26+ may block ad-hoc signed copies of Discord." >&2
+        echo "Open Discord Drover.app -> Advanced & Troubleshooting -> Create Local Certificate, or pass --identity." >&2
+    fi
+    printf '%s' "-"
+}
+
+write_drover_entitlements() {
+    mkdir -p "$ENTITLEMENTS_DIR"
+    cat > "$ENTITLEMENTS_FULL" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.network.server</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+    cat > "$ENTITLEMENTS_GPU" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.network.server</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+}
+
+write_restore_entitlements() {
+    mkdir -p "$ENTITLEMENTS_DIR"
+    cat > "$ENTITLEMENTS_RESTORE_FULL" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.network.server</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+    cat > "$ENTITLEMENTS_RESTORE_GPU" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.network.server</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+}
+
+sign_target() {
+    local target="$1"
+    local use_runtime="${2:-0}"
+    local entitlements_file="${3:-}"
+    local args=(--force --sign "$SIGNING_IDENTITY" --timestamp=none)
+    if [[ "$use_runtime" == "1" && "$SIGNING_IDENTITY" != "-" ]]; then
+        args+=(--options runtime)
+    fi
+    if [[ -n "$entitlements_file" ]]; then
+        args+=(--entitlements "$entitlements_file")
+    fi
+    codesign "${args[@]}" "$target"
+}
+
+is_main_framework_binary() {
+    local file_path="$1"
+    local file_name="${file_path##*/}"
+    local prefix="${file_path%.framework/*}"
+    if [[ "$prefix" == "$file_path" ]]; then
+        return 1
+    fi
+    local fw_name="${prefix##*/}"
+    [[ "$file_name" == "$fw_name" ]]
+}
+
+resign_bundle_inside_out() {
+    local app_bundle="$1"
+    local main_exec_name="$2"
+    local full_ent="${3:-$ENTITLEMENTS_FULL}"
+    local gpu_ent="${4:-$ENTITLEMENTS_GPU}"
+    local main_exec_path="$app_bundle/Contents/MacOS/$main_exec_name"
+
+    xattr -cr "$app_bundle" 2>/dev/null || true
+
+    # 1. All loose non-symlink native libraries across ALL of Contents/ (includes libdrover.dylib)
+    while IFS= read -r lib; do
+        [[ -n "$lib" ]] || continue
+        sign_target "$lib" 0 ""
+    done < <(
+        find "$app_bundle/Contents" -type f ! -type l \( -name "*.dylib" -o -name "*.so" -o -name "*.node" \) \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    # 2. All standalone Mach-O executables across ALL of Contents/ (includes <exe>_orig, Phoenix helpers, crashpad, ShipIt)
+    while IFS= read -r helper_bin; do
+        [[ -n "$helper_bin" ]] || continue
+        if [[ "$helper_bin" == "$main_exec_path" ]]; then
+            continue
+        fi
+        local rel="${helper_bin#"$app_bundle/Contents/"}"
+        if [[ "$rel" == *".app/Contents/MacOS/"* ]]; then
+            continue
+        fi
+        if is_main_framework_binary "$helper_bin"; then
+            continue
+        fi
+        if file -b "$helper_bin" | grep -q "Mach-O"; then
+            if [[ "$helper_bin" == *".framework/"* ]]; then
+                sign_target "$helper_bin" 1 ""
+            else
+                sign_target "$helper_bin" 1 "$full_ent"
+            fi
+        fi
+    done < <(
+        find "$app_bundle/Contents" -type f ! -type l -perm +111 \
+            ! -name "*.dylib" ! -name "*.so" ! -name "*.node" \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    # 3. All nested .framework and .app bundles across ALL of Contents/ in one deepest-first pass
+    while IFS= read -r bundle_path; do
+        [[ -n "$bundle_path" ]] || continue
+        case "$bundle_path" in
+            *.framework)
+                sign_target "$bundle_path" 1 ""
+                ;;
+            *.app)
+                local helper_lower
+                helper_lower="$(printf '%s' "${bundle_path##*/}" | tr '[:upper:]' '[:lower:]')"
+                if [[ "$helper_lower" == *"(gpu)"* ]]; then
+                    sign_target "$bundle_path" 1 "$gpu_ent"
+                else
+                    sign_target "$bundle_path" 1 "$full_ent"
+                fi
+                ;;
+        esac
+    done < <(
+        find "$app_bundle/Contents" -type d \( -name "*.framework" -o -name "*.app" \) \
+            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
+    )
+
+    # 4. Main .app bundle last (signs Contents/MacOS/$main_exec_name and seals CodeResources)
+    sign_target "$app_bundle" 1 "$full_ent"
 }
 
 # --------------------------------------------------------------------------
@@ -263,6 +517,10 @@ if [[ "$ACTION" == "status" ]]; then
     fi
     if [[ -f "$SUPPORT_DIR/drover-prefs.conf" ]]; then
         echo "Prefs:        packet_enabled=$(read_conf_value "$SUPPORT_DIR/drover-prefs.conf" packet_enabled), debug=$(read_conf_value "$SUPPORT_DIR/drover-prefs.conf" debug)"
+    fi
+    if [[ -f "$SUPPORT_DIR/drover-shim.log" ]]; then
+        log_bytes="$(stat -f '%z' "$SUPPORT_DIR/drover-shim.log" 2>/dev/null || wc -c < "$SUPPORT_DIR/drover-shim.log" | tr -d '[:space:]')"
+        echo "Debug log:    $SUPPORT_DIR/drover-shim.log (${log_bytes} bytes)"
     fi
     exit 0
 fi
@@ -312,10 +570,31 @@ if [[ "$ACTION" == "uninstall" ]]; then
         exit 1
     fi
 
-    echo "Restoring original executable in $SOURCE_APP..."
+    # Read recorded signing identity BEFORE deleting drover-install.conf so we can cleanly re-sign without dyld entitlements
+    SAVED_ID="$(read_conf_value "$INSTALL_CONF" signing_identity)"
+    if [[ -z "$SIGNING_IDENTITY" ]]; then
+        if [[ -n "$SAVED_ID" ]] && identity_is_valid "$SAVED_ID"; then
+            SIGNING_IDENTITY="$SAVED_ID"
+        else
+            SIGNING_IDENTITY="$(pick_signing_identity)"
+        fi
+    fi
+
+    echo "Restoring original executable and cleanly re-signing $SOURCE_APP (identity: $SIGNING_IDENTITY)..."
     mv -f "$ORIG_EXEC" "$MAIN_EXEC"
     rm -f "$INSTALL_DYLIB" "$INSTALL_CONF"
-    echo "Uninstalled Drover from $SOURCE_APP."
+
+    write_restore_entitlements
+    resign_bundle_inside_out "$SOURCE_APP" "$EXEC_NAME" "$ENTITLEMENTS_RESTORE_FULL" "$ENTITLEMENTS_RESTORE_GPU"
+    xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
+
+    if ! codesign --verify --deep --strict "$SOURCE_APP" >/dev/null 2>&1; then
+        echo "Warning: $SOURCE_APP was restored but failed deep code-signature verification." >&2
+        echo "Reinstall Discord from https://discord.com/download for a fresh stock signature." >&2
+        exit 1
+    fi
+
+    echo "Uninstalled Drover and cleanly re-signed $APP_NAME (no stock backup was present)."
     exit 0
 fi
 
@@ -453,52 +732,15 @@ if [[ -n "$RAW_PROXY" && "$(printf '%s' "$RAW_PROXY" | tr '[:upper:]' '[:lower:]
     fi
 fi
 
-# Discover signing identity if not explicitly set
-pick_signing_identity() {
-    local identities line hash prefix match
-    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    for prefix in \
-        "Apple Development:" \
-        "Developer ID Application:" \
-        "Apple Distribution:" \
-        "Discord Drover Local Signing"; do
-        while IFS= read -r line; do
-            [[ "$line" == *"CSSMERR"* || "$line" == *"REVOKED"* ]] && continue
-            [[ "$line" == *"\"" ]] || continue
-            match=0
-            if [[ "$prefix" == "Discord Drover Local Signing" ]]; then
-                [[ "$line" == *"\"Discord Drover Local Signing\"" ]] && match=1
-            else
-                [[ "$line" == *"\"$prefix"* ]] && match=1
-            fi
-            if [[ "$match" -eq 1 ]]; then
-                hash="$(printf '%s\n' "$line" | awk '{print $2}')"
-                if [[ "$hash" =~ ^[0-9A-Fa-f]{40}$ ]]; then
-                    printf '%s' "$hash"
-                    return 0
-                fi
-            fi
-        done <<< "$identities"
-    done
-
-    local macos_major
-    macos_major="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || echo 15)"
-    if [[ "$macos_major" =~ ^[0-9]+$ ]] && (( 10#$macos_major >= 26 )); then
-        echo "Warning: No codesigning certificate found on macOS $macos_major." >&2
-        echo "macOS 26+ may block ad-hoc signed copies of Discord." >&2
-        echo "Open Discord Drover.app -> Advanced & Troubleshooting -> Create Local Certificate, or pass --identity." >&2
-    fi
-    printf '%s' "-"
-}
-
 if [[ -z "$SIGNING_IDENTITY" ]]; then
     SIGNING_IDENTITY="$(pick_signing_identity)"
 fi
 
-mkdir -p "$SUPPORT_DIR/Entitlements" "$BACKUP_DIR" "$USER_DATA_DIR"
+mkdir -p "$ENTITLEMENTS_DIR" "$BACKUP_DIR" "$USER_DATA_DIR"
 
-# Write mutable user config (drover.ini + drover-prefs.conf)
+# Write mutable user config (drover.ini user-only 0600 + drover-prefs.conf)
 printf '[drover]\nproxy = %s\n' "$INI_PROXY_VALUE" > "$SUPPORT_DIR/drover.ini"
+chmod 600 "$SUPPORT_DIR/drover.ini"
 
 PACKET_ENABLED=1
 PACKET_LOWER="$(printf '%s' "$PACKET_ARG" | tr '[:upper:]' '[:lower:]')"
@@ -524,149 +766,7 @@ elif [[ ! -f "$SUPPORT_DIR/drover-packet.bin" ]]; then
 fi
 
 printf 'packet_enabled=%d\ndebug=%d\n' "$PACKET_ENABLED" "$DEBUG_MODE" > "$SUPPORT_DIR/drover-prefs.conf"
-
-ENTITLEMENTS_FULL="$SUPPORT_DIR/Entitlements/drover-full.plist"
-ENTITLEMENTS_GPU="$SUPPORT_DIR/Entitlements/drover-gpu.plist"
-cat > "$ENTITLEMENTS_FULL" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.cs.allow-jit</key>
-    <true/>
-    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-    <true/>
-    <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
-    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
-    <true/>
-    <key>com.apple.security.device.audio-input</key>
-    <true/>
-    <key>com.apple.security.device.camera</key>
-    <true/>
-    <key>com.apple.security.network.client</key>
-    <true/>
-    <key>com.apple.security.network.server</key>
-    <true/>
-</dict>
-</plist>
-PLIST
-
-cat > "$ENTITLEMENTS_GPU" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-    <true/>
-    <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
-    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
-    <true/>
-    <key>com.apple.security.device.audio-input</key>
-    <true/>
-    <key>com.apple.security.device.camera</key>
-    <true/>
-    <key>com.apple.security.network.client</key>
-    <true/>
-    <key>com.apple.security.network.server</key>
-    <true/>
-</dict>
-</plist>
-PLIST
-
-sign_target() {
-    local target="$1"
-    local use_runtime="${2:-0}"
-    local entitlements_file="${3:-}"
-    local args=(--force --sign "$SIGNING_IDENTITY" --timestamp=none)
-    if [[ "$use_runtime" == "1" && "$SIGNING_IDENTITY" != "-" ]]; then
-        args+=(--options runtime)
-    fi
-    if [[ -n "$entitlements_file" ]]; then
-        args+=(--entitlements "$entitlements_file")
-    fi
-    codesign "${args[@]}" "$target"
-}
-
-is_main_framework_binary() {
-    local file_path="$1"
-    local file_name="${file_path##*/}"
-    local prefix="${file_path%.framework/*}"
-    if [[ "$prefix" == "$file_path" ]]; then
-        return 1
-    fi
-    local fw_name="${prefix##*/}"
-    [[ "$file_name" == "$fw_name" ]]
-}
-
-resign_bundle_inside_out() {
-    local app_bundle="$1"
-    local main_exec_name="$2"
-    local main_exec_path="$app_bundle/Contents/MacOS/$main_exec_name"
-
-    xattr -cr "$app_bundle" 2>/dev/null || true
-
-    # 1. All loose non-symlink native libraries across ALL of Contents/ (includes libdrover.dylib)
-    while IFS= read -r lib; do
-        [[ -n "$lib" ]] || continue
-        sign_target "$lib" 0 ""
-    done < <(
-        find "$app_bundle/Contents" -type f ! -type l \( -name "*.dylib" -o -name "*.so" -o -name "*.node" \) \
-            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
-    )
-
-    # 2. All standalone Mach-O executables across ALL of Contents/ (includes <exe>_orig, Phoenix helpers, crashpad, ShipIt)
-    while IFS= read -r helper_bin; do
-        [[ -n "$helper_bin" ]] || continue
-        if [[ "$helper_bin" == "$main_exec_path" ]]; then
-            continue
-        fi
-        local rel="${helper_bin#"$app_bundle/Contents/"}"
-        if [[ "$rel" == *".app/Contents/MacOS/"* ]]; then
-            continue
-        fi
-        if is_main_framework_binary "$helper_bin"; then
-            continue
-        fi
-        if file -b "$helper_bin" | grep -q "Mach-O"; then
-            if [[ "$helper_bin" == *".framework/"* ]]; then
-                sign_target "$helper_bin" 1 ""
-            else
-                sign_target "$helper_bin" 1 "$ENTITLEMENTS_FULL"
-            fi
-        fi
-    done < <(
-        find "$app_bundle/Contents" -type f ! -type l -perm +111 \
-            ! -name "*.dylib" ! -name "*.so" ! -name "*.node" \
-            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
-    )
-
-    # 3. All nested .framework and .app bundles across ALL of Contents/ in one deepest-first pass
-    while IFS= read -r bundle_path; do
-        [[ -n "$bundle_path" ]] || continue
-        case "$bundle_path" in
-            *.framework)
-                sign_target "$bundle_path" 1 ""
-                ;;
-            *.app)
-                local helper_lower
-                helper_lower="$(printf '%s' "${bundle_path##*/}" | tr '[:upper:]' '[:lower:]')"
-                if [[ "$helper_lower" == *"(gpu)"* ]]; then
-                    sign_target "$bundle_path" 1 "$ENTITLEMENTS_GPU"
-                else
-                    sign_target "$bundle_path" 1 "$ENTITLEMENTS_FULL"
-                fi
-                ;;
-        esac
-    done < <(
-        find "$app_bundle/Contents" -type d \( -name "*.framework" -o -name "*.app" \) \
-            | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
-    )
-
-    # 4. Main .app bundle last (signs Contents/MacOS/$main_exec_name and seals CodeResources)
-    sign_target "$app_bundle" 1 "$ENTITLEMENTS_FULL"
-}
+write_drover_entitlements
 
 has_drover_entitlement() {
     local target="$1"
@@ -712,7 +812,7 @@ resign_downloaded_binaries_in_userdata() {
         local dl_exec
         dl_exec="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dl_app/Contents/Info.plist" 2>/dev/null || basename "${dl_app%.app}")"
         echo "Re-signing downloaded app bundle in UserData: $dl_app"
-        resign_bundle_inside_out "$dl_app" "$dl_exec"
+        resign_bundle_inside_out "$dl_app" "$dl_exec" "$ENTITLEMENTS_FULL" "$ENTITLEMENTS_GPU"
     done < <(
         find "$userdata_dir" \
             \( -type d "${prune_cache[@]}" -prune \) -o \
@@ -824,7 +924,7 @@ else
     printf 'profile_key=%s\nsigning_identity=%s\nconfig_dir=%s\nshim_sha256=%s\nlauncher_sha256=%s\n' \
         "$CHANNEL_KEY" "$SIGNING_IDENTITY" "$SUPPORT_DIR" "$SRC_SHIM_SHA" "$SRC_LAUNCHER_SHA" > "$INSTALL_CONF"
 
-    resign_bundle_inside_out "$SOURCE_APP" "$EXEC_NAME"
+    resign_bundle_inside_out "$SOURCE_APP" "$EXEC_NAME" "$ENTITLEMENTS_FULL" "$ENTITLEMENTS_GPU"
     codesign --verify --deep --strict "$SOURCE_APP"
     xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
 

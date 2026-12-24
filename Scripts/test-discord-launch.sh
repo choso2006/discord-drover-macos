@@ -81,7 +81,7 @@ MAIN_EXEC="$DISCORD/Contents/MacOS/$EXEC_NAME"
 ORIG_EXEC="$DISCORD/Contents/MacOS/${EXEC_NAME}_orig"
 
 # Save clean APFS CoW backup (fallback to ditto) before in-place install
-cp -cR "$DISCORD" "$BACKUP" 2>/dev/null || ditto "$DISCORD" "$BACKUP"
+cp -cRp "$DISCORD" "$BACKUP" 2>/dev/null || ditto "$DISCORD" "$BACKUP"
 ORIG_SHA="$(shasum -a 256 "$MAIN_EXEC" | awk '{print $1}')"
 
 cat > "$ENTITLEMENTS_FULL" <<'PLIST'
@@ -258,19 +258,27 @@ done
 
 if ! grep -Fq '[drover] loaded' "$LOG"; then
     details="$(tail -c 1500 "$LOG" | tr '\n' ' ' | sed 's/::/--/g')"
-    echo "::error title=In-place Discord launch smoke test failed::Discord stayed running but shim debug log did not confirm '[drover] loaded'. $details"
+    echo "::error title=In-place Discord launch smoke test failed::Discord stayed running but stdout/stderr did not confirm '[drover] loaded'. $details"
     cat "$LOG" >&2
     exit 1
 fi
 
-echo "Patched official Discord stayed running with zero wrapper env/args and confirmed '[drover] loaded'."
-grep -F '[drover]' "$LOG" | head -n 10 || true
+SHIM_LOG="$CONFIG/drover-shim.log"
+if [[ ! -f "$SHIM_LOG" ]] || ! grep -Fq '[drover] loaded' "$SHIM_LOG"; then
+    details="$(tail -c 1500 "$LOG" | tr '\n' ' ' | sed 's/::/--/g')"
+    echo "::error title=In-place Discord launch smoke test failed::Expected $SHIM_LOG to exist and contain '[drover] loaded' when debug=1. $details"
+    cat "$LOG" >&2
+    exit 1
+fi
+
+echo "Patched official Discord stayed running with zero wrapper env/args and confirmed '[drover] loaded' in both stderr and drover-shim.log."
+grep -F '[drover]' "$SHIM_LOG" | head -n 10 || true
 
 stop_discord
 
 echo "Verifying clean in-place Uninstall restores stock Discord..."
 STAGE_RESTORE="$TEMP_ROOT/Discord-restore.app"
-cp -cR "$BACKUP" "$STAGE_RESTORE" 2>/dev/null || ditto "$BACKUP" "$STAGE_RESTORE"
+cp -cRp "$BACKUP" "$STAGE_RESTORE" 2>/dev/null || ditto "$BACKUP" "$STAGE_RESTORE"
 mv "$DISCORD" "$TEMP_ROOT/Discord-old.app"
 mv "$STAGE_RESTORE" "$DISCORD"
 rm -rf "$TEMP_ROOT/Discord-old.app" "$BACKUP"

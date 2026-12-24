@@ -452,6 +452,7 @@ enum ProxyFormatting {
 enum DroverError: LocalizedError, Sendable {
     case message(String)
     case signingCertificateRequired(String)
+    case runningApplicationRequiresQuit(String)
 
     var errorDescription: String? {
         switch self {
@@ -459,11 +460,20 @@ enum DroverError: LocalizedError, Sendable {
             return text
         case .signingCertificateRequired(let text):
             return text
+        case .runningApplicationRequiresQuit(let text):
+            return text
         }
     }
 
     var isSigningCertificateRequired: Bool {
         if case .signingCertificateRequired = self {
+            return true
+        }
+        return false
+    }
+
+    var isRunningApplicationRequiresQuit: Bool {
+        if case .runningApplicationRequiresQuit = self {
             return true
         }
         return false

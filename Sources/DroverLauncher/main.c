@@ -46,6 +46,7 @@ static const char DROVER_LAUNCHER_MARKER[] = "discord-drover-macos-launcher-v1";
 static const char *volatile g_marker_anchor = DROVER_LAUNCHER_MARKER;
 
 #define DROVER_MAX_CONF_BYTES 65535u
+#define DROVER_MAX_LOG_BYTES  (2u * 1024u * 1024u)
 
 typedef enum {
     DROVER_PROXY_DIRECT = 0,
@@ -234,11 +235,11 @@ static bool parse_proxy_url(const char *url, drover_proxy_config_t *out) {
         return false;
     }
 
-    if (end > begin && end[-1] == '/') {
+    while (end > begin && end[-1] == '/') {
         end--;
-        if (begin == end) {
-            return false;
-        }
+    }
+    if (begin == end) {
+        return false;
     }
 
     drover_proxy_mode_t mode = DROVER_PROXY_HTTP;
@@ -302,8 +303,6 @@ static bool parse_proxy_url(const char *url, drover_proxy_config_t *out) {
         login_e = first_colon;
         pass_b = first_colon + 1;
         pass_e = last_at;
-        trim_span(&login_b, &login_e);
-        trim_span(&pass_b, &pass_e);
 
         size_t login_len = (size_t)(login_e - login_b);
         size_t pass_len = (size_t)(pass_e - pass_b);
@@ -714,6 +713,17 @@ static void mkdir_p(const char *dir_path, mode_t mode) {
     (void)mkdir(tmp, mode);
 }
 
+static bool dir_is_writable(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    return access(path, W_OK | X_OK) == 0;
+}
+
 static bool colon_list_contains(const char *list, const char *needle) {
     size_t needle_len = strlen(needle);
     if (list == NULL || needle_len == 0) {
@@ -936,7 +946,14 @@ int main(int argc, char **argv) {
         normalize_dir_path(env_config_dir, config_dir, sizeof(config_dir));
     } else if (install_conf.config_dir[0] != '\0') {
         normalize_dir_path(install_conf.config_dir, config_dir, sizeof(config_dir));
-    } else {
+        if (config_dir[0] != '\0' && !dir_is_writable(config_dir)) {
+            mkdir_p(config_dir, 0700);
+            if (!dir_is_writable(config_dir)) {
+                config_dir[0] = '\0';
+            }
+        }
+    }
+    if (config_dir[0] == '\0') {
         char home_dir[PATH_MAX];
         if (resolve_home_dir(home_dir)) {
             char default_cfg[PATH_MAX];
@@ -962,7 +979,8 @@ int main(int argc, char **argv) {
     char user_data_dir[PATH_MAX];
     user_data_dir[0] = '\0';
     const char *existing_user_data = getenv("DISCORD_USER_DATA_DIR");
-    if (existing_user_data != NULL && existing_user_data[0] != '\0') {
+    bool has_existing_user_data = (existing_user_data != NULL && existing_user_data[0] != '\0');
+    if (has_existing_user_data) {
         normalize_dir_path(existing_user_data, user_data_dir, sizeof(user_data_dir));
     }
 
@@ -1003,13 +1021,18 @@ int main(int argc, char **argv) {
 
     if (user_data_dir[0] != '\0') {
         mkdir_p(user_data_dir, 0700);
-        if (existing_user_data == NULL || existing_user_data[0] == '\0') {
-            (void)setenv("DISCORD_USER_DATA_DIR", user_data_dir, 1);
+        if (!has_existing_user_data) {
+            if (dir_is_writable(user_data_dir)) {
+                (void)setenv("DISCORD_USER_DATA_DIR", user_data_dir, 1);
+            } else {
+                user_data_dir[0] = '\0';
+            }
         }
     }
 
     /* Configure DYLD_INSERT_LIBRARIES without duplicating dylib_path. */
-    if (access(dylib_path, R_OK) == 0) {
+    bool shim_available = (access(dylib_path, R_OK) == 0);
+    if (shim_available) {
         const char *existing_dyld = getenv("DYLD_INSERT_LIBRARIES");
         if (existing_dyld == NULL || existing_dyld[0] == '\0') {
             (void)setenv("DYLD_INSERT_LIBRARIES", dylib_path, 1);
@@ -1025,6 +1048,14 @@ int main(int argc, char **argv) {
                 free(joined);
             }
         }
+    } else if (proxy.is_specified && proxy.mode == DROVER_PROXY_SOCKS5) {
+        fprintf(
+            stderr,
+            "Discord Drover launcher: %s is missing; falling back from SOCKS5 to Direct mode.\n",
+            dylib_path
+        );
+        proxy.is_specified = false;
+        proxy.mode = DROVER_PROXY_DIRECT;
     }
 
     (void)setenv("DROVER_MANAGED_ROOT", app_dir, 1);
@@ -1040,14 +1071,36 @@ int main(int argc, char **argv) {
     }
     if (prefs.debug_enabled) {
         const char *existing_dbg = getenv("DROVER_DEBUG");
-        if (existing_dbg == NULL || existing_dbg[0] == '\0') {
+        bool dbg_empty = (existing_dbg == NULL || existing_dbg[0] == '\0');
+        bool dbg_disabled = (existing_dbg != NULL && strcmp(existing_dbg, "0") == 0);
+        if (dbg_empty) {
             (void)setenv("DROVER_DEBUG", "1", 1);
+        }
+        if (!dbg_disabled && config_dir[0] != '\0') {
+            const char *existing_log = getenv("DROVER_LOG_FILE");
+            if (existing_log == NULL || existing_log[0] == '\0') {
+                mkdir_p(config_dir, 0700);
+                char log_path[PATH_MAX];
+                int ln = snprintf(
+                    log_path, sizeof(log_path),
+                    "%s/drover-shim.log", config_dir
+                );
+                if (ln > 0 && (size_t)ln < sizeof(log_path)) {
+                    struct stat lst;
+                    if (lstat(log_path, &lst) == 0 &&
+                        S_ISREG(lst.st_mode) &&
+                        lst.st_size > (off_t)DROVER_MAX_LOG_BYTES) {
+                        (void)truncate(log_path, 0);
+                    }
+                    (void)setenv("DROVER_LOG_FILE", log_path, 1);
+                }
+            }
         }
     }
 
     if (proxy.is_specified &&
         (proxy.mode == DROVER_PROXY_HTTP || proxy.mode == DROVER_PROXY_SOCKS5)) {
-        char env_proxy[2048];
+        char env_proxy[4096];
         if (format_http_env_proxy(&proxy, env_proxy, sizeof(env_proxy))) {
             (void)setenv("http_proxy", env_proxy, 1);
             (void)setenv("https_proxy", env_proxy, 1);

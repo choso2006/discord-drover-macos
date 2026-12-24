@@ -129,14 +129,20 @@ enum SigningManager {
         return result
     }
 
-    /// Runs a shell script with macOS administrator authorization via `osascript` (used only when an app bundle
-    /// in `/Applications` is not writable by the current user).
+    /// Runs a shell script with macOS administrator authorization via `osascript` argv (handles multi-line scripts
+    /// and arbitrary paths without AppleScript string-escaping pitfalls).
     static func runElevatedShellScript(_ shellCommand: String) throws {
-        let escapedForAppleScript = shellCommand
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escapedForAppleScript)\" with administrator privileges"
-        let output = try runTool("/usr/bin/osascript", ["-e", script], allowFailure: true)
+        let output = try runTool(
+            "/usr/bin/osascript",
+            [
+                "-e", "on run argv",
+                "-e", "do shell script (item 1 of argv) with administrator privileges",
+                "-e", "end run",
+                "--",
+                shellCommand
+            ],
+            allowFailure: true
+        )
         guard output.exitCode == 0 else {
             if isUserCanceledOutput(output.combinedOutput) {
                 throw DroverError.message("Administrator authorization was canceled.")
@@ -405,32 +411,76 @@ enum SigningManager {
         }
 
         let quotedName = "\"\(localCertificateName)\""
-        let hasReusableIdentity = output.stdout
-            .split(whereSeparator: \.isNewline)
-            .contains { rawLine in
-                let line = String(rawLine)
-                guard line.contains(quotedName) else { return false }
-                let upper = line.uppercased()
-                // Reuse untrusted identities, but do not reuse expired or revoked ones.
-                return !upper.contains("EXPIRED") && !upper.contains("REVOKED")
-            }
+        var targetHash: String?
 
-        guard hasReusableIdentity else { return nil }
+        for rawLine in output.stdout.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard line.contains(quotedName) else { continue }
+            let upper = line.uppercased()
+            // Reuse untrusted identities, but never reuse expired or revoked ones.
+            if upper.contains("EXPIRED") || upper.contains("REVOKED") {
+                continue
+            }
+            guard let firstQuote = line.firstIndex(of: "\"") else { continue }
+            let prefix = line[..<firstQuote]
+            if let hashToken = prefix
+                .split(whereSeparator: \.isWhitespace)
+                .last(where: { $0.count == 40 && $0.allSatisfy(\.isHexDigit) }) {
+                targetHash = String(hashToken).uppercased()
+                break
+            }
+        }
+
+        guard let targetHash else { return nil }
 
         guard let exported = try? runTool(
             "/usr/bin/security",
-            ["find-certificate", "-c", localCertificateName, "-p", keychainPath],
+            ["find-certificate", "-a", "-Z", "-c", localCertificateName, "-p", keychainPath],
             allowFailure: true
         ), exported.exitCode == 0 else {
             return nil
         }
 
-        let pem = exported.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard pem.contains("-----BEGIN CERTIFICATE-----"),
-              pem.contains("-----END CERTIFICATE-----") else {
-            return nil
+        return extractPEM(matchingSHA1: targetHash, from: exported.stdout)
+    }
+
+    private static func extractPEM(matchingSHA1 targetHash: String, from securityOutput: String) -> String? {
+        let normalizedTarget = targetHash.uppercased()
+        var currentHash: String?
+        var collectingPEM = false
+        var pemLines: [String] = []
+
+        for rawLine in securityOutput.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("SHA-1 hash:") {
+                let value = trimmed.dropFirst("SHA-1 hash:".count)
+                    .trimmingCharacters(in: .whitespaces)
+                    .uppercased()
+                currentHash = value
+                collectingPEM = false
+                pemLines.removeAll(keepingCapacity: true)
+                continue
+            }
+
+            if trimmed == "-----BEGIN CERTIFICATE-----" {
+                if currentHash == normalizedTarget {
+                    collectingPEM = true
+                    pemLines = [trimmed]
+                }
+                continue
+            }
+
+            if collectingPEM {
+                pemLines.append(trimmed)
+                if trimmed == "-----END CERTIFICATE-----" {
+                    return pemLines.joined(separator: "\n") + "\n"
+                }
+            }
         }
-        return pem + "\n"
+
+        return nil
     }
 
     private static func trustLocalCertificate(certURL: URL, keychainPath: String) throws -> SigningIdentity {
@@ -667,6 +717,11 @@ enum SigningManager {
 
     // MARK: - Inside-Out Signing (Never `--deep`)
 
+    enum SigningEntitlementProfile: Sendable {
+        case droverInjection
+        case cleanRestore
+    }
+
     private static let fullEntitlementsPlist = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -715,6 +770,51 @@ enum SigningManager {
     </plist>
     """
 
+    /// Clean restore entitlements for no-backup uninstall (NO `allow-dyld-environment-variables`).
+    private static let restoreFullEntitlementsPlist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>com.apple.security.cs.allow-jit</key>
+        <true/>
+        <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+        <true/>
+        <key>com.apple.security.cs.disable-library-validation</key>
+        <true/>
+        <key>com.apple.security.device.audio-input</key>
+        <true/>
+        <key>com.apple.security.device.camera</key>
+        <true/>
+        <key>com.apple.security.network.client</key>
+        <true/>
+        <key>com.apple.security.network.server</key>
+        <true/>
+    </dict>
+    </plist>
+    """
+
+    private static let restoreGpuEntitlementsPlist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+        <true/>
+        <key>com.apple.security.cs.disable-library-validation</key>
+        <true/>
+        <key>com.apple.security.device.audio-input</key>
+        <true/>
+        <key>com.apple.security.device.camera</key>
+        <true/>
+        <key>com.apple.security.network.client</key>
+        <true/>
+        <key>com.apple.security.network.server</key>
+        <true/>
+    </dict>
+    </plist>
+    """
+
     static func fullEntitlementsURL(in directory: URL) -> URL {
         directory.appendingPathComponent("drover-full.plist")
     }
@@ -733,14 +833,31 @@ enum SigningManager {
         return (fullURL, gpuURL)
     }
 
+    @discardableResult
+    static func ensureRestoreEntitlementsFiles(in directory: URL) throws -> (full: URL, gpu: URL) {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fullURL = directory.appendingPathComponent("restore-full.plist")
+        let gpuURL = directory.appendingPathComponent("restore-gpu.plist")
+        try restoreFullEntitlementsPlist.write(to: fullURL, atomically: true, encoding: .utf8)
+        try restoreGpuEntitlementsPlist.write(to: gpuURL, atomically: true, encoding: .utf8)
+        return (fullURL, gpuURL)
+    }
+
     static func resignApplicationInsideOut(
         _ application: URL,
         identity: SigningIdentity,
         entitlementsDirectory: URL,
+        entitlementProfile: SigningEntitlementProfile = .droverInjection,
         progress: (@Sendable (String) -> Void)? = nil
     ) throws {
         let fileManager = FileManager.default
-        let entitlements = try ensureEntitlementsFiles(in: entitlementsDirectory)
+        let entitlements: (full: URL, gpu: URL)
+        switch entitlementProfile {
+        case .droverInjection:
+            entitlements = try ensureEntitlementsFiles(in: entitlementsDirectory)
+        case .cleanRestore:
+            entitlements = try ensureRestoreEntitlementsFiles(in: entitlementsDirectory)
+        }
         let fullEntitlementsURL = entitlements.full
         let gpuEntitlementsURL = entitlements.gpu
 

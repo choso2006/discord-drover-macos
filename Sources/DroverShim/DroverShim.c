@@ -56,6 +56,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -185,12 +186,12 @@ DROVER_TESTABLE bool drover_parse_proxy_url(const char *url, drover_proxy_config
         return false;
     }
 
-    /* Strip one optional trailing slash (matching Options.pas /?\z). */
-    if (end > begin && end[-1] == '/') {
+    /* Strip optional trailing slashes (matching Models.swift & DroverLauncher). */
+    while (end > begin && end[-1] == '/') {
         end--;
-        if (begin == end) {
-            return false;
-        }
+    }
+    if (begin == end) {
+        return false;
     }
 
     /* Optional scheme: ([a-z\d]+):// */
@@ -257,8 +258,6 @@ DROVER_TESTABLE bool drover_parse_proxy_url(const char *url, drover_proxy_config
         login_e = first_colon;
         pass_b = first_colon + 1;
         pass_e = last_at;
-        trim_span(&login_b, &login_e);
-        trim_span(&pass_b, &pass_e);
 
         size_t login_len = (size_t)(login_e - login_b);
         size_t pass_len = (size_t)(pass_e - pass_b);
@@ -834,6 +833,8 @@ DROVER_TESTABLE bool drover_is_udp_discovery_header(
 #define DROVER_MAX_CONNECT_GATHER   (1024u * 1024u)
 #define DROVER_SYNC_TIMEOUT_MS      10000LL
 #define DROVER_UDP_PRELUDE_NS       (50L * 1000L * 1000L)
+#define DROVER_CODESIGN_TIMEOUT_MS  15000LL
+#define DROVER_CODESIGN_POLL_NS     (20L * 1000L * 1000L)
 
 static const char kHttp200Reply[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
 static const char kHttp502Reply[] = "HTTP/1.1 502 Bad Gateway\r\n\r\n";
@@ -928,10 +929,10 @@ static char g_user_data_dir_raw[PATH_MAX];
 static char g_user_data_dir_real[PATH_MAX];
 static char g_signing_identity[256];
 static char g_entitlements_path[PATH_MAX];
-static char g_http_proxy_env[2048];
-static char g_https_proxy_env[2048];
-static char g_HTTP_PROXY_env[2048];
-static char g_HTTPS_PROXY_env[2048];
+static char g_http_proxy_env[4096];
+static char g_https_proxy_env[4096];
+static char g_HTTP_PROXY_env[4096];
+static char g_HTTPS_PROXY_env[4096];
 static char g_log_file_env[PATH_MAX];
 static _Atomic int g_log_fd = -1;
 static bool g_needs_tcp_proxy = false;
@@ -994,7 +995,11 @@ static void drover_log(const char *fmt, ...) {
         (void)write(STDERR_FILENO, buf, len);
         int lfd = atomic_load_explicit(&g_log_fd, memory_order_relaxed);
         if (lfd >= 0) {
-            (void)write(lfd, buf, len);
+            if (write(lfd, buf, len) < 0 && errno == EBADF) {
+                (void)atomic_compare_exchange_strong_explicit(
+                    &g_log_fd, &lfd, -1, memory_order_relaxed, memory_order_relaxed
+                );
+            }
         }
     }
     errno = saved_errno;
@@ -1169,7 +1174,10 @@ static uint32_t fd_state_set_kind_if_unknown(int fd, uint32_t kind) {
     return actual;
 }
 
-static bool fd_state_try_claim_tcp_first_send(int fd) {
+static bool fd_state_try_claim_tcp_first_send(int fd, uint32_t *claimed_state_out) {
+    if (claimed_state_out != NULL) {
+        *claimed_state_out = 0u;
+    }
     if (fd < 0) {
         return false;
     }
@@ -1179,22 +1187,31 @@ static bool fd_state_try_claim_tcp_first_send(int fd) {
             if (fd_unpack_kind(cur) != FD_KIND_TCP || (cur & FD_TCP_FIRST_SENT) != 0u) {
                 return false;
             }
+            uint32_t next = cur | FD_TCP_FIRST_SENT;
             if (atomic_compare_exchange_weak_explicit(
-                    &g_fd_table[fd], &cur, cur | FD_TCP_FIRST_SENT,
+                    &g_fd_table[fd], &cur, next,
                     memory_order_acq_rel, memory_order_acquire)) {
+                if (claimed_state_out != NULL) {
+                    *claimed_state_out = next;
+                }
                 return true;
             }
         }
     }
     bool claimed = false;
+    uint32_t next_state = 0u;
     pthread_mutex_lock(&g_high_fd_lock);
     ssize_t idx = high_fd_find_unlocked(fd);
     if (idx >= 0 && fd_unpack_kind(g_high_fds[idx].state) == FD_KIND_TCP &&
         (g_high_fds[idx].state & FD_TCP_FIRST_SENT) == 0u) {
         g_high_fds[idx].state |= FD_TCP_FIRST_SENT;
+        next_state = g_high_fds[idx].state;
         claimed = true;
     }
     pthread_mutex_unlock(&g_high_fd_lock);
+    if (claimed && claimed_state_out != NULL) {
+        *claimed_state_out = next_state;
+    }
     return claimed;
 }
 
@@ -1225,32 +1242,6 @@ static bool fd_state_try_claim_udp_discovery(int fd) {
     }
     pthread_mutex_unlock(&g_high_fd_lock);
     return claimed;
-}
-
-static void fd_state_set_reply(int fd, uint32_t reply_state, uint32_t reply_offset) {
-    if (fd < 0) {
-        return;
-    }
-    if (fd < DROVER_FD_TABLE_SIZE) {
-        uint32_t cur = atomic_load_explicit(&g_fd_table[fd], memory_order_acquire);
-        for (;;) {
-            if (fd_unpack_kind(cur) != FD_KIND_TCP) {
-                return;
-            }
-            uint32_t next = fd_with_reply(cur, reply_state, reply_offset);
-            if (atomic_compare_exchange_weak_explicit(
-                    &g_fd_table[fd], &cur, next,
-                    memory_order_acq_rel, memory_order_acquire)) {
-                return;
-            }
-        }
-    }
-    pthread_mutex_lock(&g_high_fd_lock);
-    ssize_t idx = high_fd_find_unlocked(fd);
-    if (idx >= 0 && fd_unpack_kind(g_high_fds[idx].state) == FD_KIND_TCP) {
-        g_high_fds[idx].state = fd_with_reply(g_high_fds[idx].state, reply_state, reply_offset);
-    }
-    pthread_mutex_unlock(&g_high_fd_lock);
 }
 
 static void fd_state_update_reply_if_expected(
@@ -1384,6 +1375,18 @@ static bool send_all_sync(
     size_t len,
     int64_t deadline_ms
 ) {
+    int prev_nosigpipe = 0;
+    socklen_t opt_len = (socklen_t)sizeof(prev_nosigpipe);
+    bool toggled_nosigpipe = false;
+    if (getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &prev_nosigpipe, &opt_len) == 0 &&
+        prev_nosigpipe == 0) {
+        int one = 1;
+        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one)) == 0) {
+            toggled_nosigpipe = true;
+        }
+    }
+
+    bool ok = true;
     size_t sent_total = 0;
     while (sent_total < len) {
         ssize_t rc = send(fd, data + sent_total, len - sent_total, MSG_DONTWAIT);
@@ -1393,20 +1396,30 @@ static bool send_all_sync(
         }
         if (rc == 0) {
             errno = ECONNABORTED;
-            return false;
+            ok = false;
+            break;
         }
         if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (!wait_socket_ready(fd, POLLOUT, deadline_ms)) {
-                return false;
+                ok = false;
+                break;
             }
             continue;
         }
-        return false;
+        ok = false;
+        break;
     }
-    return true;
+
+    if (toggled_nosigpipe) {
+        int saved_err = errno;
+        int zero = 0;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &zero, (socklen_t)sizeof(zero));
+        errno = saved_err;
+    }
+    return ok;
 }
 
 /* Note: when flags contains MSG_PEEK, want_len MUST be 1. */
@@ -1471,7 +1484,7 @@ static bool resolve_packet_path(char *out, size_t out_size) {
     return n > 0 && (size_t)n < out_size;
 }
 
-static void send_udp_chunk(
+static bool send_udp_chunk(
     int fd,
     const uint8_t *data,
     size_t len,
@@ -1487,18 +1500,18 @@ static void send_udp_chunk(
             rc = send(fd, data, len, 0);
         }
         if (rc >= 0) {
-            return;
+            return true;
         }
         if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (!wait_socket_ready(fd, POLLOUT, deadline)) {
-                return;
+                return false;
             }
             continue;
         }
-        return;
+        return false;
     }
 }
 
@@ -1523,8 +1536,14 @@ static void send_udp_prelude(
                 if (pkt_buf != NULL) {
                     size_t nread = fread(pkt_buf, 1u, to_read, fp);
                     if (nread > 0) {
-                        send_udp_chunk(fd, pkt_buf, nread, destination, destination_length);
-                        sent_packet_bytes = nread;
+                        if (send_udp_chunk(fd, pkt_buf, nread, destination, destination_length)) {
+                            sent_packet_bytes = nread;
+                        } else {
+                            drover_log(
+                                "[drover] udp prelude packet send failed fd=%d len=%zu errno=%d\n",
+                                fd, nread, errno
+                            );
+                        }
                     }
                     free(pkt_buf);
                 }
@@ -1535,8 +1554,8 @@ static void send_udp_prelude(
 
     const uint8_t zero = 0x00u;
     const uint8_t one = 0x01u;
-    send_udp_chunk(fd, &zero, 1u, destination, destination_length);
-    send_udp_chunk(fd, &one, 1u, destination, destination_length);
+    (void)send_udp_chunk(fd, &zero, 1u, destination, destination_length);
+    (void)send_udp_chunk(fd, &one, 1u, destination, destination_length);
 
     drover_log("[drover] udp prelude fd=%d packet=%zuB\n", fd, sent_packet_bytes);
     sleep_50ms();
@@ -1577,7 +1596,8 @@ static bool needs_tcp_proxy_interception(void) {
 static drover_send_result_t handle_socks5_connect(
     int fd,
     const uint8_t *request,
-    size_t request_len
+    size_t request_len,
+    uint32_t claimed_state
 ) {
     char target_host[256];
     uint16_t target_port = 0;
@@ -1678,7 +1698,7 @@ static drover_send_result_t handle_socks5_connect(
         return DROVER_SEND_ERROR;
     }
 
-    fd_state_set_reply(fd, FD_REPLY_PENDING, 0u);
+    fd_state_update_reply_if_expected(fd, claimed_state, FD_REPLY_PENDING, 0u);
     drover_log(
         "[drover] socks5 connect fd=%d target=%s:%u auth=%d\n",
         fd, target_host, (unsigned)target_port, used_auth ? 1 : 0
@@ -1717,13 +1737,15 @@ static drover_send_result_t handle_http_basic_auth(
 static drover_send_result_t handle_first_tcp_send(
     int fd,
     const uint8_t *request,
-    size_t request_len
+    size_t request_len,
+    uint32_t claimed_state
 ) {
-    if (request == NULL || request_len < 12u || memcmp(request, "CONNECT ", 8u) != 0) {
+    if (request == NULL || request_len < 12u || request_len > DROVER_MAX_CONNECT_GATHER ||
+        memcmp(request, "CONNECT ", 8u) != 0) {
         return DROVER_SEND_PASSTHROUGH;
     }
     if (g_proxy.mode == DROVER_PROXY_SOCKS5) {
-        return handle_socks5_connect(fd, request, request_len);
+        return handle_socks5_connect(fd, request, request_len, claimed_state);
     }
     if (g_proxy.mode == DROVER_PROXY_HTTP && g_proxy.has_auth) {
         return handle_http_basic_auth(fd, request, request_len);
@@ -2070,9 +2092,11 @@ static ssize_t handle_send_impl(
         kind = classify_or_probe_fd(fd, NULL, 0);
     }
     if (kind == FD_KIND_TCP) {
-        if (needs_tcp_proxy_interception() && fd_state_try_claim_tcp_first_send(fd)) {
+        uint32_t claimed_state = 0u;
+        if (needs_tcp_proxy_interception() &&
+            fd_state_try_claim_tcp_first_send(fd, &claimed_state)) {
             drover_send_result_t res = handle_first_tcp_send(
-                fd, (const uint8_t *)buffer, length
+                fd, (const uint8_t *)buffer, length, claimed_state
             );
             if (res == DROVER_SEND_HANDLED) {
                 in_drover_hook--;
@@ -2125,9 +2149,11 @@ static ssize_t handle_sendto_impl(
         kind = classify_or_probe_fd(fd, destination, destination_length);
     }
     if (kind == FD_KIND_TCP) {
-        if (needs_tcp_proxy_interception() && fd_state_try_claim_tcp_first_send(fd)) {
+        uint32_t claimed_state = 0u;
+        if (needs_tcp_proxy_interception() &&
+            fd_state_try_claim_tcp_first_send(fd, &claimed_state)) {
             drover_send_result_t res = handle_first_tcp_send(
-                fd, (const uint8_t *)buffer, length
+                fd, (const uint8_t *)buffer, length, claimed_state
             );
             if (res == DROVER_SEND_HANDLED) {
                 in_drover_hook--;
@@ -2196,7 +2222,9 @@ static ssize_t handle_sendmsg_impl(
                 message->msg_iov, message->msg_iovlen,
                 prefix, sizeof(prefix), &total_len, &iov_valid
             );
-            if (iov_valid && total_len > 0 && fd_state_try_claim_tcp_first_send(fd) &&
+            uint32_t claimed_state = 0u;
+            if (iov_valid && total_len > 0 &&
+                fd_state_try_claim_tcp_first_send(fd, &claimed_state) &&
                 total_len >= 12u && total_len <= DROVER_MAX_CONNECT_GATHER &&
                 prefix_len == 8u && memcmp(prefix, "CONNECT ", 8u) == 0) {
                 uint8_t *combined = gather_iov_all(
@@ -2204,7 +2232,7 @@ static ssize_t handle_sendmsg_impl(
                 );
                 if (combined != NULL) {
                     drover_send_result_t res = handle_first_tcp_send(
-                        fd, combined, total_len
+                        fd, combined, total_len, claimed_state
                     );
                     int saved_err = errno;
                     free(combined);
@@ -2262,9 +2290,10 @@ static ssize_t handle_write_impl(
             return real_fn(fd, buffer, length);
         }
         in_drover_hook++;
-        if (fd_state_try_claim_tcp_first_send(fd)) {
+        uint32_t claimed_state = 0u;
+        if (fd_state_try_claim_tcp_first_send(fd, &claimed_state)) {
             drover_send_result_t res = handle_first_tcp_send(
-                fd, (const uint8_t *)buffer, length
+                fd, (const uint8_t *)buffer, length, claimed_state
             );
             if (res == DROVER_SEND_HANDLED) {
                 in_drover_hook--;
@@ -2306,9 +2335,11 @@ static ssize_t handle_write_impl(
 
     in_drover_hook++;
     kind = classify_or_probe_fd(fd, NULL, 0);
-    if (kind == FD_KIND_TCP && maybe_tcp && fd_state_try_claim_tcp_first_send(fd)) {
+    uint32_t claimed_state = 0u;
+    if (kind == FD_KIND_TCP && maybe_tcp &&
+        fd_state_try_claim_tcp_first_send(fd, &claimed_state)) {
         drover_send_result_t res = handle_first_tcp_send(
-            fd, (const uint8_t *)buffer, length
+            fd, (const uint8_t *)buffer, length, claimed_state
         );
         if (res == DROVER_SEND_HANDLED) {
             in_drover_hook--;
@@ -2361,13 +2392,14 @@ static ssize_t handle_writev_impl(
         }
 
         in_drover_hook++;
-        if (fd_state_try_claim_tcp_first_send(fd) &&
+        uint32_t claimed_state = 0u;
+        if (fd_state_try_claim_tcp_first_send(fd, &claimed_state) &&
             total_len >= 12u && total_len <= DROVER_MAX_CONNECT_GATHER &&
             prefix_len == 8u && memcmp(prefix, "CONNECT ", 8u) == 0) {
             uint8_t *combined = gather_iov_all(iov, iovlen, total_len);
             if (combined != NULL) {
                 drover_send_result_t res = handle_first_tcp_send(
-                    fd, combined, total_len
+                    fd, combined, total_len, claimed_state
                 );
                 int saved_err = errno;
                 free(combined);
@@ -2431,11 +2463,13 @@ static ssize_t handle_writev_impl(
 
     in_drover_hook++;
     kind = classify_or_probe_fd(fd, NULL, 0);
-    if (kind == FD_KIND_TCP && maybe_tcp && fd_state_try_claim_tcp_first_send(fd)) {
+    uint32_t claimed_state = 0u;
+    if (kind == FD_KIND_TCP && maybe_tcp &&
+        fd_state_try_claim_tcp_first_send(fd, &claimed_state)) {
         uint8_t *combined = gather_iov_all(iov, iovlen, total_len);
         if (combined != NULL) {
             drover_send_result_t res = handle_first_tcp_send(
-                fd, combined, total_len
+                fd, combined, total_len, claimed_state
             );
             int saved_err = errno;
             free(combined);
@@ -3185,6 +3219,8 @@ static void maybe_resign_userdata_binary(const char *target_path) {
     bool have_fa = (posix_spawn_file_actions_init(&fa) == 0);
     if (have_fa) {
         if (posix_spawn_file_actions_addopen(
+                &fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0 ||
+            posix_spawn_file_actions_addopen(
                 &fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0 ||
             posix_spawn_file_actions_addopen(
                 &fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0) {
@@ -3203,20 +3239,54 @@ static void maybe_resign_userdata_binary(const char *target_path) {
     free_envp_array(cs_envp);
 
     int exit_rc = -1;
+    bool timed_out = false;
     if (spawn_rc == 0 && cs_pid > 0) {
         int status = 0;
-        pid_t waited;
-        do {
-            waited = waitpid(cs_pid, &status, 0);
-        } while (waited < 0 && errno == EINTR);
-        if (waited == cs_pid && WIFEXITED(status)) {
-            exit_rc = WEXITSTATUS(status);
+        int64_t deadline = monotonic_ms() + DROVER_CODESIGN_TIMEOUT_MS;
+        for (;;) {
+            pid_t waited = waitpid(cs_pid, &status, WNOHANG);
+            if (waited == cs_pid) {
+                if (WIFEXITED(status)) {
+                    exit_rc = WEXITSTATUS(status);
+                }
+                break;
+            }
+            if (waited < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (monotonic_ms() >= deadline) {
+                timed_out = true;
+                (void)kill(cs_pid, SIGKILL);
+                do {
+                    waited = waitpid(cs_pid, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+                break;
+            }
+            struct timespec req;
+            req.tv_sec = 0;
+            req.tv_nsec = DROVER_CODESIGN_POLL_NS;
+            struct timespec rem;
+            while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+                if (monotonic_ms() >= deadline) {
+                    break;
+                }
+                req = rem;
+            }
         }
+    }
+
+    if (timed_out) {
+        drover_log("[drover] resign timeout pid=%d path=%s\n", (int)cs_pid, target_path);
     }
 
     pthread_mutex_unlock(&g_resign_lock);
 
-    drover_log("[drover] resigned child path=%s rc=%d\n", target_path, exit_rc);
+    if (!timed_out) {
+        drover_log("[drover] resigned child path=%s rc=%d\n", target_path, exit_rc);
+    }
     errno = saved_errno;
 }
 
@@ -3433,10 +3503,13 @@ static char **build_merged_child_envp(char *const envp[]) {
     }
 
     if (proxy_active) {
-        char fallback[2048];
-        fallback[0] = '\0';
+        char live_proxy[4096];
+        live_proxy[0] = '\0';
         const char *primary = NULL;
-        if (g_http_proxy_env[0] != '\0') {
+        bool have_live = format_fallback_http_proxy_env(live_proxy, sizeof(live_proxy));
+        if (have_live) {
+            primary = live_proxy;
+        } else if (g_http_proxy_env[0] != '\0') {
             primary = g_http_proxy_env;
         } else if (g_https_proxy_env[0] != '\0') {
             primary = g_https_proxy_env;
@@ -3444,14 +3517,20 @@ static char **build_merged_child_envp(char *const envp[]) {
             primary = g_HTTP_PROXY_env;
         } else if (g_HTTPS_PROXY_env[0] != '\0') {
             primary = g_HTTPS_PROXY_env;
-        } else if (format_fallback_http_proxy_env(fallback, sizeof(fallback))) {
-            primary = fallback;
         }
 
-        const char *v_http = (g_http_proxy_env[0] != '\0') ? g_http_proxy_env : primary;
-        const char *v_https = (g_https_proxy_env[0] != '\0') ? g_https_proxy_env : primary;
-        const char *v_HTTP = (g_HTTP_PROXY_env[0] != '\0') ? g_HTTP_PROXY_env : primary;
-        const char *v_HTTPS = (g_HTTPS_PROXY_env[0] != '\0') ? g_HTTPS_PROXY_env : primary;
+        const char *v_http = have_live
+            ? primary
+            : ((g_http_proxy_env[0] != '\0') ? g_http_proxy_env : primary);
+        const char *v_https = have_live
+            ? primary
+            : ((g_https_proxy_env[0] != '\0') ? g_https_proxy_env : primary);
+        const char *v_HTTP = have_live
+            ? primary
+            : ((g_HTTP_PROXY_env[0] != '\0') ? g_HTTP_PROXY_env : primary);
+        const char *v_HTTPS = have_live
+            ? primary
+            : ((g_HTTPS_PROXY_env[0] != '\0') ? g_HTTPS_PROXY_env : primary);
 
         bool ok = true;
         if (v_http != NULL && ok) {
@@ -3466,7 +3545,7 @@ static char **build_merged_child_envp(char *const envp[]) {
         if (v_HTTPS != NULL && ok) {
             ok = env_vec_push_kv(&vec, "HTTPS_PROXY", v_HTTPS);
         }
-        secure_zero(fallback, sizeof(fallback));
+        secure_zero(live_proxy, sizeof(live_proxy));
         if (!ok) {
             free_envp_array(vec.items);
             return NULL;
@@ -3709,6 +3788,11 @@ static void drover_init(void) {
     if (g_debug_enabled && g_log_file_env[0] != '\0') {
         int lfd = open(g_log_file_env, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (lfd >= 0) {
+            int high_fd = fcntl(lfd, F_DUPFD_CLOEXEC, 128);
+            if (high_fd >= 0) {
+                close(lfd);
+                lfd = high_fd;
+            }
             fd_state_set_new(lfd, FD_KIND_IGNORED);
             atomic_store_explicit(&g_log_fd, lfd, memory_order_relaxed);
         }

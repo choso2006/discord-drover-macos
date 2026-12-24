@@ -27,6 +27,11 @@ struct DiscordDroverApp: App {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(controller.busy)
 
+                Button("Open Debug Log") {
+                    controller.openDebugLog()
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
                 Button("Open Support Folder") {
                     controller.openSupportFolder()
                 }

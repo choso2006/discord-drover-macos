@@ -178,17 +178,15 @@ if ! codesign -d --entitlements - --xml "$PHOENIX_CHILD" 2>/dev/null \
 fi
 echo "Verified spawned Phoenix child binary was re-signed with Drover entitlements."
 
-# 11. In-place DroverLauncher end-to-end test (Electron + Phoenix mock .app bundles, clean env)
+# 11. In-place DroverLauncher end-to-end tests (Electron, Phoenix, log rotation, IPv6/special-char proxies, missing config_dir)
 if [[ -n "$LAUNCHER" ]]; then
-    run_launcher_case() {
-        local label="$1"
-        local app_dir="$2"
-        local profile_key="$3"
-        local is_electron="$4"
-        local probe_mode="$5"
-        local log="$TEMP_ROOT/launcher-${profile_key}.log"
-        local pid status details
+    prepare_mock_app() {
+        local app_dir="$1"
+        local profile_key="$2"
+        local is_electron="$3"
+        local conf_dir="$4"
 
+        rm -rf "$app_dir"
         mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Frameworks" "$app_dir/Contents/Resources"
         if [[ "$is_electron" == "1" ]]; then
             mkdir -p "$app_dir/Contents/Frameworks/Electron Framework.framework"
@@ -203,13 +201,22 @@ if [[ -n "$LAUNCHER" ]]; then
             "$app_dir/Contents/Frameworks/libdrover.dylib"
 
         printf 'profile_key=%s\nsigning_identity=-\nconfig_dir=%s\n' \
-            "$profile_key" "$CONFIG" > "$app_dir/Contents/Resources/drover-install.conf"
+            "$profile_key" "$conf_dir" > "$app_dir/Contents/Resources/drover-install.conf"
 
         codesign --force --sign - --timestamp=none "$app_dir/Contents/Frameworks/libdrover.dylib"
         codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" \
             "$app_dir/Contents/MacOS/Discord_orig"
         codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" \
             "$app_dir/Contents/MacOS/Discord"
+    }
+
+    invoke_mock_app() {
+        local label="$1"
+        local app_dir="$2"
+        local probe_mode="$3"
+        TEST_INDEX=$((TEST_INDEX + 1))
+        local log="$TEMP_ROOT/${TEST_INDEX}-${probe_mode}.log"
+        local pid status details
 
         echo "Testing $label..."
         env -i \
@@ -252,19 +259,50 @@ if [[ -n "$LAUNCHER" ]]; then
     printf 'packet_enabled=1\ndebug=1\n' > "$CONFIG/drover-prefs.conf"
     printf 'launcher-pkt-ok' > "$CONFIG/drover-packet.bin"
 
-    run_launcher_case \
-        "DroverLauncher E2E (Mock Electron bundle, clean env)" \
+    # Pre-seed drover-shim.log with 2.5 MiB (2,621,440 bytes) to prove >2 MiB rotation/truncation works!
+    dd if=/dev/zero bs=65536 count=40 2>/dev/null | tr '\0' 'X' > "$CONFIG/drover-shim.log"
+
+    prepare_mock_app "$TEMP_ROOT/MockElectron.app" "MockElectron" "1" "$CONFIG"
+    invoke_mock_app \
+        "DroverLauncher E2E (Mock Electron bundle + >2 MiB log rotation)" \
         "$TEMP_ROOT/MockElectron.app" \
-        "MockElectron" \
-        "1" \
         "launcher-probe"
 
-    run_launcher_case \
+    ROTATED_SIZE="$(stat -f '%z' "$CONFIG/drover-shim.log" 2>/dev/null || echo 0)"
+    if (( ROTATED_SIZE <= 0 || ROTATED_SIZE >= 2097152 )) || ! grep -Fq '[drover] loaded' "$CONFIG/drover-shim.log"; then
+        echo "::error title=DROVER_LOG_FILE rotation failed::Expected rotated drover-shim.log size in (0, 2097152) containing '[drover] loaded', got size=$ROTATED_SIZE."
+        exit 1
+    fi
+    echo "Verified drover-shim.log rotated from 2.5 MiB down to ${ROTATED_SIZE} bytes and contains '[drover] loaded'."
+
+    prepare_mock_app "$TEMP_ROOT/MockPhoenix.app" "MockPhoenix" "0" "$CONFIG"
+    invoke_mock_app \
         "DroverLauncher E2E (Mock Phoenix/Native bundle, clean env)" \
         "$TEMP_ROOT/MockPhoenix.app" \
-        "MockPhoenix" \
-        "0" \
         "launcher-probe-phoenix"
+
+    # IPv6 bracketed SOCKS5 proxy + special-char password
+    printf '[drover]\nproxy = socks5://user:p@ss:w%%rd /1@[::1]:1080\n' > "$CONFIG/drover.ini"
+    invoke_mock_app \
+        "DroverLauncher E2E (SOCKS5 IPv6 + special-char password)" \
+        "$TEMP_ROOT/MockElectron.app" \
+        "launcher-probe-socks5-ipv6"
+
+    # IPv6 bracketed HTTP proxy + special-char username & password (percent-encoding check)
+    printf '[drover]\nproxy = http://u@c:p@ss:w%% 1/2@[::1]:8080\n' > "$CONFIG/drover.ini"
+    invoke_mock_app \
+        "DroverLauncher E2E (HTTP IPv6 + special-char credentials)" \
+        "$TEMP_ROOT/MockElectron.app" \
+        "launcher-probe-http-ipv6"
+
+    # Deleted / missing config_dir recovery probe (must recreate UserData/<profile_key> and launch Direct mode)
+    MISSING_CFG="$TEMP_ROOT/deleted-config-dir"
+    rm -rf "$MISSING_CFG"
+    prepare_mock_app "$TEMP_ROOT/MockMissingCfg.app" "MockMissingCfg" "1" "$MISSING_CFG"
+    invoke_mock_app \
+        "DroverLauncher E2E (missing config_dir recovery -> Direct mode)" \
+        "$TEMP_ROOT/MockMissingCfg.app" \
+        "launcher-probe-missing-config"
 fi
 
 echo "All Drover shim and launcher integration tests passed."

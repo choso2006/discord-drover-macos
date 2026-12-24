@@ -75,9 +75,10 @@ mkdir -p "$INSTALL_DIR"
 rm -rf "$DEST_APP"
 ditto "$ROOT/build/Discord Drover.app" "$DEST_APP"
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
+codesign --verify --deep --strict "$DEST_APP"
 
 echo
 echo "Success! Opening Discord Drover now..."
-echo "Tip: Right-click its Dock icon -> Options -> Keep in Dock for one-click access next time."
+echo "Tip: Click Install inside Discord Drover, then close it and open regular Discord from your Dock."
 echo
 open "$DEST_APP"

@@ -37,6 +37,11 @@ struct ContentView: View {
             .padding(22)
         }
         .frame(minWidth: 520, idealWidth: 560, minHeight: 420)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !controller.busy {
+                controller.refreshInstallAndProfileStatus()
+            }
+        }
         .fileImporter(
             isPresented: $choosingPacket,
             allowedContentTypes: [.data],
@@ -455,6 +460,13 @@ struct ContentView: View {
 
             if controller.statusKind == .error {
                 HStack(spacing: 10) {
+                    if controller.hasDebugLog {
+                        Button("Open Debug Log") {
+                            controller.openDebugLog()
+                        }
+                        .controlSize(.small)
+                    }
+
                     Button("Open Support Folder") {
                         controller.openSupportFolder()
                     }
@@ -616,7 +628,7 @@ struct ContentView: View {
                 Divider()
 
                 // Diagnostics
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Diagnostics")
                         .font(.subheadline.weight(.semibold))
 
@@ -626,9 +638,20 @@ struct ContentView: View {
                     )
                     .disabled(controller.busy)
 
-                    Text("Leave off during normal use for zero logging overhead.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text("Writes to drover-shim.log when enabled. Leave off during normal use for zero overhead.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            controller.openDebugLog()
+                        } label: {
+                            Label("Open Debug Log", systemImage: "doc.text")
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.busy || !controller.hasDebugLog)
+                    }
                 }
 
                 Divider()

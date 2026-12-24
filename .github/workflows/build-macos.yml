@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Print macOS toolchain versions
         run: |
@@ -38,7 +38,7 @@ jobs:
           swift --version
           clang --version
 
-      - name: Preflight check (Unix LF, Info.plist XML, executable bits)
+      - name: Preflight check (Unix LF, Info.plist XML, AppIcon.icns, executable bits)
         run: |
           python3 - <<'PY'
           import os, pathlib, plistlib, sys
@@ -51,11 +51,18 @@ jobs:
               print("CRLF line endings detected in:", bad, file=sys.stderr)
               sys.exit(1)
           plist_path = pathlib.Path("App/Info.plist")
-          plistlib.loads(plist_path.read_bytes())
+          plist = plistlib.loads(plist_path.read_bytes())
+          if plist.get("CFBundleIconFile") != "AppIcon":
+              print("App/Info.plist missing CFBundleIconFile == 'AppIcon'", file=sys.stderr)
+              sys.exit(1)
+          icns_path = pathlib.Path("Resources/AppIcon.icns")
+          if not icns_path.exists() or not icns_path.read_bytes().startswith(b"icns"):
+              print("Resources/AppIcon.icns missing or invalid icns header", file=sys.stderr)
+              sys.exit(1)
           cmd = pathlib.Path("Build and Open Discord Drover.command")
           if cmd.exists() and not os.access(cmd, os.X_OK):
               print("::warning title=Executable bit missing::Build and Open Discord Drover.command is not +x (run git update-index --chmod=+x before committing from Windows).")
-          print("Preflight passed: Unix LF line endings and valid App/Info.plist.")
+          print("Preflight passed: Unix LF line endings, valid App/Info.plist, and valid Resources/AppIcon.icns.")
           PY
 
       - name: Build universal app and run shim + launcher tests
@@ -90,7 +97,7 @@ jobs:
           cat build/SHA256SUMS.txt
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Discord-Drover-macOS
           path: |
@@ -100,7 +107,7 @@ jobs:
 
       - name: Publish GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             build/Discord-Drover-macOS.dmg

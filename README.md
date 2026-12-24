@@ -1,5 +1,9 @@
 # Discord Drover for macOS
 
+[![Build & Release macOS](https://github.com/choso2006/discord-drover-macos/actions/workflows/build-macos.yml/badge.svg)](https://github.com/choso2006/discord-drover-macos/actions/workflows/build-macos.yml)
+[![Latest Release](https://img.shields.io/github/v/release/choso2006/discord-drover-macos)](https://github.com/choso2006/discord-drover-macos/releases/latest)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-blue)
+
 A macOS port of [hdrover/discord-drover](https://github.com/hdrover/discord-drover) for Apple Silicon and Intel Macs running macOS 13 or later.
 
 Install it once into Discord, close Discord Drover, and open regular Discord straight from your Dock or Applications folder as usual. There is no background wrapper app to keep open, and Discord runs with full Apple Metal GPU acceleration.
@@ -81,10 +85,11 @@ In Automatic mode, Discord Drover picks the first valid identity it finds in thi
 - **Microphone not picking up voice:** Open **System Settings -> Privacy & Security -> Microphone** and make sure **Discord** is turned on, then restart Discord.
 - **Voice still stuck on "RTC Connecting":** Open **Advanced & Troubleshooting -> UDP Voice Packet** in Discord Drover. Click **Import .bin...** to try a different `drover-packet.bin` (it is re-read on every new voice connection, so you don't even have to restart Discord), toggle the packet file off to test `0x00`/`0x01` only, or click **Restore Built-in** to go back to the default packet.
 - **Discord updated itself and Drover stopped working:** A full Discord desktop update replaces the app bundle with a fresh stock copy. Reopen **Discord Drover** (it will show **Not Installed**) and click **Install** again.
-- **Settings, backups, and diagnostics:** Open **Advanced & Troubleshooting** to click **Open Support Folder** or **Copy Diagnostics** (proxy passwords are automatically redacted). Debug logging is off by default for zero overhead and can be enabled in Advanced when troubleshooting. All Drover files live in `~/Library/Application Support/Discord Drover/`:
+- **Settings, backups, and diagnostics:** Open **Advanced & Troubleshooting** to click **Open Support Folder**, **Open Debug Log** (`Cmd+Shift+L`), or **Copy Diagnostics** (proxy passwords are automatically redacted). Debug logging is off by default for zero overhead; when enabled, `drover-launcher` writes shim logs to `drover-shim.log` even when Discord is launched from the Dock or Finder. All Drover files live in `~/Library/Application Support/Discord Drover/`:
   - `drover.ini` - saved proxy config
   - `drover-prefs.conf` - packet toggle and debug preference
   - `drover-packet.bin` - active UDP prelude packet
+  - `drover-shim.log` - shim debug log (created only when debug logging is enabled)
   - `Backups/` - APFS backups of stock Discord bundles for 1-click Uninstall
   - `UserData/` - per-channel Discord profiles
 

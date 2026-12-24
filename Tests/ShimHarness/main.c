@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -413,9 +414,126 @@ static int test_udp_suite(void) {
           "Connected UDP send() original 74-byte discovery packet did not follow.");
 
     close(sender3);
+
+    /* 7. Connected UDP socket with write() triggers prelude + ~50ms pause + original. */
+    int sender4 = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender4 >= 0, "Could not create connected UDP sender for write().");
+    CHECK(connect(sender4, (const struct sockaddr *)&destination, sizeof(destination)) == 0,
+          "Could not connect UDP sender for write().");
+    unsigned char discovery4[74];
+    fill_discovery_packet(discovery4, 0x91);
+    int64_t t3 = monotonic_ms();
+    CHECK(write(sender4, discovery4, sizeof(discovery4)) == (ssize_t)sizeof(discovery4),
+          "Connected UDP discovery write() failed.");
+    int64_t elapsed4 = monotonic_ms() - t3;
+    CHECK(elapsed4 >= 35, "Expected >=35ms prelude pause on connected UDP write().");
+
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)(sizeof(updated_packet) - 1) &&
+              memcmp(received, updated_packet, sizeof(updated_packet) - 1) == 0,
+          "Connected UDP write() did not inject drover-packet.bin first.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x00, "Connected UDP write() 0x00 prelude missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x01, "Connected UDP write() 0x01 prelude missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)sizeof(discovery4) &&
+              memcmp(received, discovery4, sizeof(discovery4)) == 0,
+          "Connected UDP write() original 74-byte discovery packet did not follow.");
+    close(sender4);
+
+    /* 8. Connected UDP socket with scattered writev() triggers prelude + ~50ms pause + original. */
+    int sender5 = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender5 >= 0, "Could not create connected UDP sender for writev().");
+    CHECK(connect(sender5, (const struct sockaddr *)&destination, sizeof(destination)) == 0,
+          "Could not connect UDP sender for writev().");
+    unsigned char wp0[2] = { 0x00, 0x01 };
+    unsigned char wp1[2] = { 0x00, 0x46 };
+    unsigned char wp2[70];
+    memset(wp2, 0x92, sizeof(wp2));
+    unsigned char expected_writev[74];
+    memcpy(expected_writev, wp0, 2);
+    memcpy(expected_writev + 2, wp1, 2);
+    memcpy(expected_writev + 4, wp2, 70);
+    struct iovec wiov[3] = {
+        { .iov_base = wp0, .iov_len = sizeof(wp0) },
+        { .iov_base = wp1, .iov_len = sizeof(wp1) },
+        { .iov_base = wp2, .iov_len = sizeof(wp2) }
+    };
+    int64_t t4 = monotonic_ms();
+    CHECK(writev(sender5, wiov, 3) == 74, "Connected UDP discovery writev() failed.");
+    int64_t elapsed5 = monotonic_ms() - t4;
+    CHECK(elapsed5 >= 35, "Expected >=35ms prelude pause on connected UDP writev().");
+
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)(sizeof(updated_packet) - 1) &&
+              memcmp(received, updated_packet, sizeof(updated_packet) - 1) == 0,
+          "Connected UDP writev() did not inject drover-packet.bin first.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x00, "Connected UDP writev() 0x00 prelude missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x01, "Connected UDP writev() 0x01 prelude missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 74 && memcmp(received, expected_writev, 74) == 0,
+          "Connected UDP writev() original 74-byte discovery packet did not follow.");
+    close(sender5);
     close(receiver);
 
-    /* 7. AF_UNIX SOCK_DGRAM socketpair with 74-byte discovery magic MUST NOT be modified. */
+    /* 9. AF_INET6 loopback (::1) UDP sendto() triggers prelude (gracefully skipped if IPv6 unavailable). */
+    bool ipv6_tested = false;
+    int rx6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (rx6 < 0 && (errno == EAFNOSUPPORT || errno == EPROTONOSUPPORT)) {
+        puts("UDP AF_INET6 loopback skipped (IPv6 not supported on host).");
+    } else {
+        CHECK(rx6 >= 0, "Could not create AF_INET6 UDP receiver.");
+        set_receive_timeout(rx6, 3);
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_addr = in6addr_loopback;
+        if (bind(rx6, (const struct sockaddr *)&addr6, sizeof(addr6)) != 0) {
+            int bind_err = errno;
+            close(rx6);
+            if (bind_err == EAFNOSUPPORT || bind_err == EADDRNOTAVAIL) {
+                puts("UDP AF_INET6 loopback skipped (::1 not available on host).");
+            } else {
+                FAIL("Could not bind AF_INET6 UDP receiver on ::1.");
+            }
+        } else {
+            socklen_t addr6_len = sizeof(addr6);
+            CHECK(getsockname(rx6, (struct sockaddr *)&addr6, &addr6_len) == 0,
+                  "Could not read bound AF_INET6 UDP port.");
+            int tx6 = socket(AF_INET6, SOCK_DGRAM, 0);
+            CHECK(tx6 >= 0, "Could not create AF_INET6 UDP sender.");
+            unsigned char discovery6[74];
+            fill_discovery_packet(discovery6, 0x96);
+            int64_t t6 = monotonic_ms();
+            CHECK(sendto(tx6, discovery6, sizeof(discovery6), 0,
+                         (const struct sockaddr *)&addr6, sizeof(addr6)) ==
+                      (ssize_t)sizeof(discovery6),
+                  "AF_INET6 UDP discovery sendto() failed.");
+            int64_t elapsed6 = monotonic_ms() - t6;
+            CHECK(elapsed6 >= 35, "Expected >=35ms prelude pause on AF_INET6 UDP sendto().");
+
+            length = recvfrom(rx6, received, sizeof(received), 0, NULL, NULL);
+            CHECK(length == (ssize_t)(sizeof(updated_packet) - 1) &&
+                      memcmp(received, updated_packet, sizeof(updated_packet) - 1) == 0,
+                  "AF_INET6 UDP did not inject drover-packet.bin first.");
+            length = recvfrom(rx6, received, sizeof(received), 0, NULL, NULL);
+            CHECK(length == 1 && received[0] == 0x00, "AF_INET6 UDP 0x00 prelude missing.");
+            length = recvfrom(rx6, received, sizeof(received), 0, NULL, NULL);
+            CHECK(length == 1 && received[0] == 0x01, "AF_INET6 UDP 0x01 prelude missing.");
+            length = recvfrom(rx6, received, sizeof(received), 0, NULL, NULL);
+            CHECK(length == (ssize_t)sizeof(discovery6) &&
+                      memcmp(received, discovery6, sizeof(discovery6)) == 0,
+                  "AF_INET6 UDP original 74-byte discovery packet did not follow.");
+            close(tx6);
+            close(rx6);
+            ipv6_tested = true;
+        }
+    }
+
+    /* 10. AF_UNIX SOCK_DGRAM socketpair with 74-byte discovery magic MUST NOT be modified. */
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0, "Could not create AF_UNIX socketpair.");
     set_receive_timeout(sv[1], 3);
@@ -430,7 +548,7 @@ static int test_udp_suite(void) {
     close(sv[0]);
     close(sv[1]);
 
-    /* 8. AF_UNIX SOCK_DGRAM created via socket() + sendto() MUST NOT be modified. */
+    /* 11. AF_UNIX SOCK_DGRAM created via socket() + sendto() MUST NOT be modified. */
     char dir_tmpl[] = "/tmp/duxXXXXXX";
     char *unix_dir = mkdtemp(dir_tmpl);
     CHECK(unix_dir != NULL, "Could not create temp dir for AF_UNIX socket test.");
@@ -467,8 +585,9 @@ static int test_udp_suite(void) {
               memcmp(received, unix_payload, sizeof(unix_payload)) == 0,
           "AF_UNIX socket() datagram was modified by UDP shim.");
 
-    printf("UDP suite passed (elapsed1=%lldms, elapsed2=%lldms, elapsed3=%lldms, fd_reused=%d).\n",
-           (long long)elapsed1, (long long)elapsed2, (long long)elapsed3, old_fd);
+    printf("UDP suite passed (elapsed1=%lldms, elapsed2=%lldms, elapsed3=%lldms, elapsed4=%lldms, elapsed5=%lldms, ipv6=%d, fd_reused=%d).\n",
+           (long long)elapsed1, (long long)elapsed2, (long long)elapsed3,
+           (long long)elapsed4, (long long)elapsed5, ipv6_tested ? 1 : 0, old_fd);
     return 0;
 }
 
@@ -1764,6 +1883,39 @@ static bool str_ends_with(const char *str, const char *suffix) {
     return memcmp(str + (str_len - suffix_len), suffix, suffix_len) == 0;
 }
 
+static bool file_contains_substr(const char *path, const char *needle) {
+    if (path == NULL || needle == NULL) {
+        return false;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    char *buf = (char *)malloc(65536u);
+    if (buf == NULL) {
+        fclose(fp);
+        return false;
+    }
+    size_t n = fread(buf, 1u, 65535u, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    bool found = strstr(buf, needle) != NULL;
+    free(buf);
+    return found;
+}
+
+static int check_launcher_debug_log_if_enabled(void) {
+    const char *dbg = getenv("DROVER_DEBUG");
+    if (dbg != NULL && strcmp(dbg, "1") == 0) {
+        const char *log_file = getenv("DROVER_LOG_FILE");
+        CHECK(log_file != NULL && str_ends_with(log_file, "/drover-shim.log"),
+              "launcher-probe: DROVER_LOG_FILE missing or does not end with /drover-shim.log when debug=1.");
+        CHECK(file_contains_substr(log_file, "[drover] loaded"),
+              "launcher-probe: drover-shim.log missing '[drover] loaded'.");
+    }
+    return 0;
+}
+
 static int test_launcher_probe(int argc, char **argv, bool is_phoenix) {
     const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
     const char *config_dir = getenv("DROVER_CONFIG_DIR");
@@ -1780,6 +1932,9 @@ static int test_launcher_probe(int argc, char **argv, bool is_phoenix) {
           "launcher-probe: DROVER_CONFIG_DIR was not set by drover-launcher.");
     CHECK(managed_root != NULL && managed_root[0] != '\0',
           "launcher-probe: DROVER_MANAGED_ROOT was not set by drover-launcher.");
+    if (check_launcher_debug_log_if_enabled() != 0) {
+        return 1;
+    }
 
     const char *expected_ud_suffix = is_phoenix ? "/UserData/MockPhoenix" : "/UserData/MockElectron";
     CHECK(user_data != NULL && str_ends_with(user_data, expected_ud_suffix),
@@ -1872,6 +2027,120 @@ static int test_launcher_probe(int argc, char **argv, bool is_phoenix) {
     return 0;
 }
 
+static int test_launcher_probe_ipv6_proxy(
+    int argc,
+    char **argv,
+    const char *expected_env_proxy,
+    const char *expected_proxy_flag,
+    int expected_port,
+    const char *label
+) {
+    const char *http_proxy = getenv("http_proxy");
+    const char *https_proxy = getenv("https_proxy");
+    const char *upper_http_proxy = getenv("HTTP_PROXY");
+    const char *upper_https_proxy = getenv("HTTPS_PROXY");
+
+    CHECK(http_proxy != NULL && strcmp(http_proxy, expected_env_proxy) == 0,
+          "launcher-probe (IPv6 proxy): http_proxy mismatch.");
+    CHECK(https_proxy != NULL && strcmp(https_proxy, expected_env_proxy) == 0,
+          "launcher-probe (IPv6 proxy): https_proxy mismatch.");
+    CHECK(upper_http_proxy != NULL && strcmp(upper_http_proxy, expected_env_proxy) == 0,
+          "launcher-probe (IPv6 proxy): HTTP_PROXY mismatch.");
+    CHECK(upper_https_proxy != NULL && strcmp(upper_https_proxy, expected_env_proxy) == 0,
+          "launcher-probe (IPv6 proxy): HTTPS_PROXY mismatch.");
+    CHECK(getenv("no_proxy") == NULL && getenv("NO_PROXY") == NULL,
+          "launcher-probe (IPv6 proxy): no_proxy / NO_PROXY was not unset.");
+
+    bool saw_proxy_server = false;
+    bool saw_user_data_dir = false;
+    for (int i = 1; i < argc; i++) {
+        CHECK(strcmp(argv[i], "--disable-gpu") != 0,
+              "launcher-probe (IPv6 proxy): --disable-gpu must NEVER be passed.");
+        if (strcmp(argv[i], expected_proxy_flag) == 0) {
+            saw_proxy_server = true;
+        }
+        if (strncmp(argv[i], "--user-data-dir=", 16) == 0 &&
+            str_ends_with(argv[i] + 16, "/UserData/MockElectron")) {
+            saw_user_data_dir = true;
+        }
+    }
+    CHECK(saw_proxy_server, "launcher-probe (IPv6 proxy): --proxy-server flag mismatch.");
+    CHECK(saw_user_data_dir, "launcher-probe (IPv6 proxy): missing --user-data-dir flag.");
+
+#if defined(__APPLE__)
+    /* CFNetwork and SCDynamicStore must expose unbracketed ::1 */
+    if (test_sysproxy_spoofed("::1", expected_port) != 0) {
+        return 1;
+    }
+#else
+    (void)expected_port;
+#endif
+
+    printf("DroverLauncher IPv6/special-char proxy probe passed (%s).\n", label);
+    return 0;
+}
+
+static int test_launcher_probe_missing_config(int argc, char **argv) {
+    const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
+    const char *user_data = getenv("DISCORD_USER_DATA_DIR");
+    CHECK(inserted != NULL && strstr(inserted, "Contents/Frameworks/libdrover.dylib") != NULL,
+          "launcher-probe (missing config): DYLD_INSERT_LIBRARIES missing.");
+    CHECK(user_data != NULL && str_ends_with(user_data, "/UserData/MockMissingCfg"),
+          "launcher-probe (missing config): DISCORD_USER_DATA_DIR suffix mismatch.");
+
+    struct stat st;
+    CHECK(stat(user_data, &st) == 0 && S_ISDIR(st.st_mode),
+          "launcher-probe (missing config): DroverLauncher did not recreate UserData/<profile_key>.");
+
+    CHECK(getenv("http_proxy") == NULL && getenv("https_proxy") == NULL &&
+              getenv("HTTP_PROXY") == NULL && getenv("HTTPS_PROXY") == NULL,
+          "launcher-probe (missing config): expected Direct mode with proxy env vars unset.");
+
+    bool saw_user_data_dir = false;
+    for (int i = 1; i < argc; i++) {
+        CHECK(strcmp(argv[i], "--disable-gpu") != 0,
+              "launcher-probe (missing config): --disable-gpu must NEVER be passed.");
+        CHECK(strncmp(argv[i], "--proxy-server=", 15) != 0,
+              "launcher-probe (missing config): Direct mode must not pass --proxy-server.");
+        if (strncmp(argv[i], "--user-data-dir=", 16) == 0 &&
+            str_ends_with(argv[i] + 16, "/UserData/MockMissingCfg")) {
+            saw_user_data_dir = true;
+        }
+    }
+    CHECK(saw_user_data_dir, "launcher-probe (missing config): missing --user-data-dir flag.");
+
+    /* Verify Direct-mode UDP prelude still fires cleanly with built-in 0x00, 0x01 only */
+    struct sockaddr_in destination;
+    int receiver = make_udp_receiver(&destination);
+    CHECK(receiver >= 0, "launcher-probe (missing config): could not create UDP receiver.");
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender >= 0, "launcher-probe (missing config): could not create UDP sender.");
+
+    unsigned char discovery[74];
+    fill_discovery_packet(discovery, 0xA9);
+    CHECK(sendto(sender, discovery, sizeof(discovery), 0,
+                 (const struct sockaddr *)&destination, sizeof(destination)) ==
+              (ssize_t)sizeof(discovery),
+          "launcher-probe (missing config): discovery sendto failed.");
+
+    unsigned char received[256];
+    ssize_t length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x00,
+          "launcher-probe (missing config): 0x00 prelude byte missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x01,
+          "launcher-probe (missing config): 0x01 prelude byte missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)sizeof(discovery) &&
+              memcmp(received, discovery, sizeof(discovery)) == 0,
+          "launcher-probe (missing config): original 74-byte discovery datagram did not follow.");
+
+    close(sender);
+    close(receiver);
+    puts("DroverLauncher missing config_dir recovery probe passed (recreated UserData + Direct mode).");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     setbuf(stdout, NULL);
@@ -1880,7 +2149,8 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage: %s udp|udp-no-packet|udp-nonstrict|http|socks5|socks5-auth|"
                 "sysproxy <direct|host port>|phoenix-spawn <child_path>|udp-child|"
-                "launcher-probe|launcher-probe-phoenix\n",
+                "launcher-probe|launcher-probe-phoenix|launcher-probe-socks5-ipv6|"
+                "launcher-probe-http-ipv6|launcher-probe-missing-config\n",
                 argv[0]);
         return 2;
     }
@@ -1890,6 +2160,27 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "launcher-probe-phoenix") == 0) {
             return test_launcher_probe(argc, argv, true);
+        }
+        if (strcmp(argv[i], "launcher-probe-socks5-ipv6") == 0) {
+            return test_launcher_probe_ipv6_proxy(
+                argc, argv,
+                "http://[::1]:1080",
+                "--proxy-server=http://[::1]:1080",
+                1080,
+                "SOCKS5 IPv6 + special-char password"
+            );
+        }
+        if (strcmp(argv[i], "launcher-probe-http-ipv6") == 0) {
+            return test_launcher_probe_ipv6_proxy(
+                argc, argv,
+                "http://u%40c:p%40ss%3Aw%25%201%2F2@[::1]:8080",
+                "--proxy-server=http://[::1]:8080",
+                8080,
+                "HTTP IPv6 + percent-encoded special-char credentials"
+            );
+        }
+        if (strcmp(argv[i], "launcher-probe-missing-config") == 0) {
+            return test_launcher_probe_missing_config(argc, argv);
         }
         if (strcmp(argv[i], "launcher-probe") == 0) {
             return test_launcher_probe(argc, argv, false);

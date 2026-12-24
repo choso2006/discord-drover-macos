@@ -122,6 +122,11 @@ if [[ ! -f "$ROOT/Resources/drover-packet.bin" ]]; then
     exit 1
 fi
 
+if [[ ! -f "$ROOT/Resources/AppIcon.icns" ]]; then
+    echo "Missing macOS app icon at $ROOT/Resources/AppIcon.icns" >&2
+    exit 1
+fi
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/App/Info.plist" "$APP/Contents/Info.plist"
@@ -132,6 +137,7 @@ chmod 755 "$APP/Contents/Resources/libdrover.dylib"
 cp "$LAUNCHER" "$APP/Contents/Resources/drover-launcher"
 chmod 755 "$APP/Contents/Resources/drover-launcher"
 cp "$ROOT/Resources/drover-packet.bin" "$APP/Contents/Resources/drover-packet.bin"
+cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 # Ensure portable install_name on libdrover.dylib before signing
 install_name_tool -id "@rpath/libdrover.dylib" "$APP/Contents/Resources/libdrover.dylib"
