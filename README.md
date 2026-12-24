@@ -1,12 +1,4 @@
-<p align="center">
-  <img src="docs/app-icon.png" alt="Discord Drover icon" width="88" height="88">
-</p>
-
 <h1 align="center">Discord Drover for macOS</h1>
-
-<p align="center">
-  Patch Discord in place on macOS so voice chat connects on UDP-blocked networks, with optional HTTP and SOCKS5 proxying.
-</p>
 
 <p align="center">
   <a href="https://github.com/choso2006/discord-drover-macos/releases/latest"><img src="https://img.shields.io/badge/Download-DMG-5865F2?style=flat&logo=apple&logoColor=white" alt="Download DMG"></a>
@@ -16,17 +8,6 @@
   <img src="https://img.shields.io/badge/arch-Apple%20Silicon%20%2B%20Intel-0D9488?style=flat" alt="Apple Silicon + Intel">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat" alt="MIT License"></a>
 </p>
-
-<p align="center">
-  <a href="#install">Install</a> &middot;
-  <a href="#usage">Usage</a> &middot;
-  <a href="#proxy-modes">Proxy modes</a> &middot;
-  <a href="#how-it-works">How it works</a> &middot;
-  <a href="#troubleshooting">Troubleshooting</a> &middot;
-  <a href="#building-testing-and-cli">Build &amp; CLI</a>
-</p>
-
-<br>
 
 macOS port of [hdrover/discord-drover](https://github.com/hdrover/discord-drover) for Apple Silicon and Intel Macs (macOS 13+). It patches Discord in place so voice chat works on networks that block or throttle Discord UDP (stuck on "RTC Connecting" or 5,000 ms ping, common in the UAE and similar regions), and optionally routes Discord through an HTTP or SOCKS5 proxy.
 
@@ -76,16 +57,16 @@ To change proxy settings later, reopen `Discord Drover`, update your settings, a
 
 The UDP voice prelude (`drover-packet.bin`, `0x00`, `0x01`, 50 ms wait before each new 74-byte `00 01 00 46` Discord IP Discovery socket) runs in every mode.
 
-| Mode | TCP traffic | Voice UDP |
-| --- | --- | --- |
-| `Direct` | Untouched. | Runs UDP voice prelude. |
-| `HTTP` | Sets HTTP proxy env vars (and `--proxy-server=http://host:port` on Electron) and injects `Proxy-Authorization: Basic ...` into `CONNECT` requests when credentials are configured. | Runs UDP voice prelude. |
-| `SOCKS5` | Routes Discord through your SOCKS5 proxy and translates child HTTP `CONNECT` handshakes to SOCKS5, including RFC 1929 username/password auth when credentials are set. | Runs UDP voice prelude. |
+| Mode | TCP traffic |
+| --- | --- |
+| `Direct` | Untouched. |
+| `HTTP` | Sets HTTP proxy env vars (and `--proxy-server=http://host:port` on Electron) and injects `Proxy-Authorization: Basic ...` into `CONNECT` requests when credentials are configured. |
+| `SOCKS5` | Routes Discord through your SOCKS5 proxy and translates child HTTP `CONNECT` handshakes to SOCKS5, including RFC 1929 username/password auth when credentials are set. |
 
 ## How it works
 
 <p align="center">
-  <img src="docs/how-it-works.png" alt="How Discord Drover works on macOS" width="840">
+  <img src="docs/how-it-works.png" alt="How Discord Drover works on macOS" width="780">
 </p>
 
 Before touching Discord, Drover makes an APFS copy-on-write backup of the stock bundle in `~/Library/Application Support/Discord Drover/Backups/`. It renames `Contents/MacOS/Discord` to `Discord_orig`, puts a small C launcher (`drover-launcher`) in its place, copies `libdrover.dylib` into `Contents/Frameworks/`, writes install metadata to `Contents/Resources/drover-install.conf`, and re-signs everything inside `Contents/` from the inside out.
