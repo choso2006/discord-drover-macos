@@ -76,6 +76,32 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Frutiger Aero Gradients
+
+    private var aeroBlueGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.61, green: 0.92, blue: 1.00),
+                Color(red: 0.10, green: 0.76, blue: 1.00),
+                Color(red: 0.00, green: 0.45, blue: 0.92),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private var aeroGreenGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.72, green: 1.00, blue: 0.43),
+                Color(red: 0.23, green: 0.88, blue: 0.35),
+                Color(red: 0.05, green: 0.62, blue: 0.34),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
     // MARK: - Header
 
     private var headerSection: some View {
@@ -83,9 +109,10 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Discord Drover")
                     .font(.title2.bold())
+                    .foregroundStyle(aeroBlueGradient)
                 Text("Install once into Discord, then open Discord normally from your Dock or Applications.")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(aeroGreenGradient)
             }
 
             Spacer(minLength: 8)
@@ -132,6 +159,7 @@ struct ContentView: View {
                 HStack(alignment: .center, spacing: 8) {
                     Text("Discord App")
                         .font(.headline)
+                        .foregroundStyle(aeroBlueGradient)
                         .frame(width: 110, alignment: .leading)
 
                     if controller.applications.isEmpty {
@@ -208,6 +236,7 @@ struct ContentView: View {
             HStack(alignment: .center, spacing: 10) {
                 Text("Mode")
                     .font(.headline)
+                    .foregroundStyle(aeroBlueGradient)
                     .frame(width: 110, alignment: .leading)
 
                 Picker("", selection: $controller.mode) {
@@ -227,7 +256,7 @@ struct ContentView: View {
                         : "Direct mode will run with minimal UDP prelude (optional packet is currently disabled in Advanced)."
                 )
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(aeroGreenGradient)
                 .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
@@ -318,9 +347,10 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(controller.runningDiscordName) is currently running")
                     .font(.headline)
+                    .foregroundStyle(aeroBlueGradient)
                 Text("Close \(controller.runningDiscordName) first so Drover can safely update the application bundle.")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(aeroGreenGradient)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -351,12 +381,13 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("One-Time Signing Certificate Needed")
                     .font(.headline)
+                    .foregroundStyle(aeroBlueGradient)
                 Text(
                     "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate for patched Discord apps. " +
                     "Create a local certificate in one click (no Xcode needed), or use a free Apple Development certificate."
                 )
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(aeroGreenGradient)
                 .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -486,6 +517,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("UDP Voice Packet")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(aeroGreenGradient)
 
                     Toggle("Send optional UDP voice packet before IP Discovery", isOn: $controller.packetEnabled)
                         .disabled(controller.busy)
@@ -525,6 +557,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Code Signing")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(aeroGreenGradient)
 
                     Text(controller.resolvedSigningSummary)
                         .font(.caption)
@@ -579,6 +612,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Diagnostics")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(aeroGreenGradient)
 
                     Toggle(
                         "Enable diagnostic logging (debug=1 in drover-prefs.conf)",
@@ -606,6 +640,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Maintenance")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(aeroGreenGradient)
 
                     HStack(spacing: 8) {
                         Button("Open Support Folder") {
@@ -642,6 +677,7 @@ struct ContentView: View {
         } label: {
             Text("Advanced & Troubleshooting")
                 .font(.headline)
+                .foregroundStyle(aeroBlueGradient)
         }
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -662,13 +698,34 @@ private struct CertificateGuideSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Code-Signing Certificate Options")
                 .font(.title3.bold())
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.61, green: 0.92, blue: 1.00),
+                            Color(red: 0.10, green: 0.76, blue: 1.00),
+                            Color(red: 0.00, green: 0.45, blue: 0.92),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
 
             Text(
                 "When Discord Drover installs into your Discord app, it saves an instant APFS backup of the unmodified app and re-signs the patched bundle. " +
                 "macOS 26+ requires a trusted certificate instead of ad-hoc signing."
             )
             .font(.callout)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.72, green: 1.00, blue: 0.43),
+                        Color(red: 0.23, green: 0.88, blue: 0.35),
+                        Color(red: 0.05, green: 0.62, blue: 0.34),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
             .fixedSize(horizontal: false, vertical: true)
 
             GroupBox("Option 1 — Instant Local Certificate (Recommended, No Xcode Needed)") {

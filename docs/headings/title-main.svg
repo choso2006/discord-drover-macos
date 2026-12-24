@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="613" height="54" viewBox="0 0 613 54" role="img" aria-label="Discord Drover for macOS">
+  <defs>
+    <linearGradient id="aeroBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#9BEBFF"/>
+      <stop offset="46%" stop-color="#19C2FF"/>
+      <stop offset="54%" stop-color="#0092F4"/>
+      <stop offset="100%" stop-color="#0052CC"/>
+    </linearGradient>
+    <filter id="glow" x="-4%" y="-15%" width="108%" height="140%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1.2" flood-color="rgba(0, 152, 255, 0.28)"/>
+    </filter>
+  </defs>
+  <text x="306" y="39" text-anchor="middle" fill="url(#aeroBlue)" filter="url(#glow)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="38" font-weight="700" letter-spacing="-0.02em">Discord Drover for macOS</text>
+</svg>
