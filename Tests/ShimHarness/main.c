@@ -1748,6 +1748,130 @@ static int test_udp_child(void) {
     return 0;
 }
 
+/* -------------------------------------------------------------------------- */
+/* In-Place DroverLauncher End-to-End Probe (Electron & Phoenix)              */
+/* -------------------------------------------------------------------------- */
+
+static bool str_ends_with(const char *str, const char *suffix) {
+    if (str == NULL || suffix == NULL) {
+        return false;
+    }
+    size_t str_len = strlen(str);
+    size_t suffix_len = strlen(suffix);
+    if (suffix_len > str_len) {
+        return false;
+    }
+    return memcmp(str + (str_len - suffix_len), suffix, suffix_len) == 0;
+}
+
+static int test_launcher_probe(int argc, char **argv, bool is_phoenix) {
+    const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
+    const char *config_dir = getenv("DROVER_CONFIG_DIR");
+    const char *user_data = getenv("DISCORD_USER_DATA_DIR");
+    const char *managed_root = getenv("DROVER_MANAGED_ROOT");
+    const char *http_proxy = getenv("http_proxy");
+    const char *https_proxy = getenv("https_proxy");
+    const char *upper_http_proxy = getenv("HTTP_PROXY");
+    const char *upper_https_proxy = getenv("HTTPS_PROXY");
+
+    CHECK(inserted != NULL && strstr(inserted, "Contents/Frameworks/libdrover.dylib") != NULL,
+          "launcher-probe: DYLD_INSERT_LIBRARIES missing Contents/Frameworks/libdrover.dylib.");
+    CHECK(config_dir != NULL && config_dir[0] != '\0',
+          "launcher-probe: DROVER_CONFIG_DIR was not set by drover-launcher.");
+    CHECK(managed_root != NULL && managed_root[0] != '\0',
+          "launcher-probe: DROVER_MANAGED_ROOT was not set by drover-launcher.");
+
+    const char *expected_ud_suffix = is_phoenix ? "/UserData/MockPhoenix" : "/UserData/MockElectron";
+    CHECK(user_data != NULL && str_ends_with(user_data, expected_ud_suffix),
+          "launcher-probe: DISCORD_USER_DATA_DIR did not match expected profile_key path.");
+
+    const char *expected_env_proxy = "http://user:pass@127.0.0.1:8080";
+    CHECK(http_proxy != NULL && strcmp(http_proxy, expected_env_proxy) == 0,
+          "launcher-probe: http_proxy mismatch.");
+    CHECK(https_proxy != NULL && strcmp(https_proxy, expected_env_proxy) == 0,
+          "launcher-probe: https_proxy mismatch.");
+    CHECK(upper_http_proxy != NULL && strcmp(upper_http_proxy, expected_env_proxy) == 0,
+          "launcher-probe: HTTP_PROXY mismatch.");
+    CHECK(upper_https_proxy != NULL && strcmp(upper_https_proxy, expected_env_proxy) == 0,
+          "launcher-probe: HTTPS_PROXY mismatch.");
+    CHECK(getenv("no_proxy") == NULL && getenv("NO_PROXY") == NULL,
+          "launcher-probe: no_proxy / NO_PROXY was not unset in proxy mode.");
+
+    bool saw_user_data_dir = false;
+    bool saw_proxy_server = false;
+    for (int i = 1; i < argc; i++) {
+        CHECK(strcmp(argv[i], "--disable-gpu") != 0,
+              "launcher-probe: --disable-gpu must NEVER be passed.");
+        if (strncmp(argv[i], "--user-data-dir=", 16) == 0 &&
+            str_ends_with(argv[i] + 16, expected_ud_suffix)) {
+            saw_user_data_dir = true;
+        }
+        if (strcmp(argv[i], "--proxy-server=http://127.0.0.1:8080") == 0) {
+            saw_proxy_server = true;
+        }
+    }
+
+    if (!is_phoenix) {
+        CHECK(saw_user_data_dir,
+              "launcher-probe (Electron): missing --user-data-dir=.../UserData/MockElectron.");
+        CHECK(saw_proxy_server,
+              "launcher-probe (Electron): missing --proxy-server=http://127.0.0.1:8080.");
+    } else {
+        CHECK(!saw_user_data_dir,
+              "launcher-probe (Phoenix): must NOT receive Chromium --user-data-dir flag.");
+        CHECK(!saw_proxy_server,
+              "launcher-probe (Phoenix): must NOT receive Chromium --proxy-server flag.");
+#if defined(__APPLE__)
+        if (test_sysproxy_spoofed("127.0.0.1", 8080) != 0) {
+            return 1;
+        }
+#endif
+    }
+
+    /* Verify live UDP prelude actually fires inside the exec'd Discord_orig process! */
+    struct sockaddr_in destination;
+    int receiver = make_udp_receiver(&destination);
+    CHECK(receiver >= 0, "launcher-probe: could not create UDP receiver.");
+    int sender = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(sender >= 0, "launcher-probe: could not create UDP sender.");
+
+    unsigned char discovery[74];
+    fill_discovery_packet(discovery, is_phoenix ? 0xA2 : 0xA1);
+    int64_t t0 = monotonic_ms();
+    CHECK(sendto(sender, discovery, sizeof(discovery), 0,
+                 (const struct sockaddr *)&destination, sizeof(destination)) ==
+              (ssize_t)sizeof(discovery),
+          "launcher-probe: discovery sendto failed.");
+    int64_t elapsed = monotonic_ms() - t0;
+    CHECK(elapsed >= 35, "launcher-probe: expected >=35ms prelude pause (~50ms).");
+
+    const char expected_pkt[] = "launcher-pkt-ok";
+    const size_t expected_pkt_len = sizeof(expected_pkt) - 1;
+    unsigned char received[256];
+    ssize_t length;
+
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)expected_pkt_len &&
+              memcmp(received, expected_pkt, expected_pkt_len) == 0,
+          "launcher-probe: drover-packet.bin was not injected by libdrover.dylib.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x00,
+          "launcher-probe: 0x00 prelude byte missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == 1 && received[0] == 0x01,
+          "launcher-probe: 0x01 prelude byte missing.");
+    length = recvfrom(receiver, received, sizeof(received), 0, NULL, NULL);
+    CHECK(length == (ssize_t)sizeof(discovery) &&
+              memcmp(received, discovery, sizeof(discovery)) == 0,
+          "launcher-probe: original 74-byte discovery datagram did not follow.");
+
+    close(sender);
+    close(receiver);
+    printf("DroverLauncher end-to-end probe passed (%s, elapsed=%lldms).\n",
+           is_phoenix ? "Phoenix/Native" : "Electron", (long long)elapsed);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     setbuf(stdout, NULL);
@@ -1755,10 +1879,23 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "Usage: %s udp|udp-no-packet|udp-nonstrict|http|socks5|socks5-auth|"
-                "sysproxy <direct|host port>|phoenix-spawn <child_path>|udp-child\n",
+                "sysproxy <direct|host port>|phoenix-spawn <child_path>|udp-child|"
+                "launcher-probe|launcher-probe-phoenix\n",
                 argv[0]);
         return 2;
     }
+
+    /* Check launcher-probe modes across all argv positions because drover-launcher
+       may prepend or append Chromium flags relative to caller arguments. */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "launcher-probe-phoenix") == 0) {
+            return test_launcher_probe(argc, argv, true);
+        }
+        if (strcmp(argv[i], "launcher-probe") == 0) {
+            return test_launcher_probe(argc, argv, false);
+        }
+    }
+
     if (argc == 2 && strcmp(argv[1], "udp") == 0) return test_udp_suite();
     if (argc == 2 && strcmp(argv[1], "udp-no-packet") == 0) return test_udp_no_packet();
     if (argc == 2 && strcmp(argv[1], "udp-nonstrict") == 0) return test_udp_nonstrict();

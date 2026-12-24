@@ -17,7 +17,7 @@ struct DiscordDroverApp: App {
         WindowGroup("Discord Drover") {
             ContentView(controller: controller)
         }
-        .defaultSize(width: 560, height: 500)
+        .defaultSize(width: 560, height: 490)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
@@ -27,10 +27,10 @@ struct DiscordDroverApp: App {
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(controller.busy)
 
-                Button("Open Launch Log") {
-                    controller.openLaunchLog()
+                Button("Open Support Folder") {
+                    controller.openSupportFolder()
                 }
-                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .keyboardShortcut("f", modifiers: [.command, .shift])
 
                 Button("Copy Diagnostics") {
                     controller.copyDiagnostics()

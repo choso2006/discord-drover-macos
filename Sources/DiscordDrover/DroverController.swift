@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -11,10 +10,10 @@ enum StatusKind: Equatable, Sendable {
     case error
 }
 
-struct LaunchResult: Sendable {
+struct InstallResult: Sendable {
     let message: String
     let warning: String?
-    let signingIdentityName: String
+    let wasFastPath: Bool
 }
 
 @MainActor
@@ -24,8 +23,8 @@ final class DroverController: ObservableObject {
         didSet {
             guard !isInitializing else { return }
             defaults.set(selectedApplicationPath, forKey: DefaultsKey.selectedAppPath)
-            showRunningDiscordPrompt = false
-            refreshAuxiliaryStatus()
+            pendingRunningAction = nil
+            refreshInstallAndProfileStatus()
         }
     }
 
@@ -44,21 +43,16 @@ final class DroverController: ObservableObject {
                 seedDefaultPacketIfNeeded()
             }
             updatePacketStatus()
+            persistPrefsConfIfInstalled()
         }
     }
     @Published var packetStatus: PacketStatus = .missing
 
-    @Published var debugLogging: Bool = true {
+    @Published var debugLogging: Bool = false {
         didSet {
             guard !isInitializing else { return }
             defaults.set(debugLogging, forKey: DefaultsKey.debugLogging)
-        }
-    }
-
-    @Published var disableGPU: Bool = false {
-        didSet {
-            guard !isInitializing else { return }
-            defaults.set(disableGPU, forKey: DefaultsKey.disableGPU)
+            persistPrefsConfIfInstalled()
         }
     }
 
@@ -68,21 +62,22 @@ final class DroverController: ObservableObject {
             guard !isInitializing else { return }
             defaults.set(signingPreference.storageValue, forKey: DefaultsKey.signingPreference)
             updateSigningSummary()
+            refreshInstallAndProfileStatus()
         }
     }
     @Published var resolvedSigningSummary: String = ""
     @Published var needsSigningCertificate: Bool = false
 
+    @Published var installState: DroverInstallState = .notInstalled
     @Published var status: String = ""
     @Published var statusKind: StatusKind = .neutral
     @Published var busy: Bool = false
     @Published var busyMessage: String = ""
-    @Published var showRunningDiscordPrompt: Bool = false
+    @Published var pendingRunningAction: PendingDiscordAction? = nil
     @Published var runningDiscordName: String = ""
 
-    @Published var canRevealManagedCopy: Bool = false
-    @Published var hasLaunchLog: Bool = false
     @Published var hasSeparateProfile: Bool = false
+    @Published var hasBackup: Bool = false
     @Published var hasBundledDefaultPacket: Bool = false
 
     private let defaults = UserDefaults.standard
@@ -94,26 +89,30 @@ final class DroverController: ObservableObject {
         static let customDiscordAppPaths = "customDiscordAppPaths"
         static let packetEnabled = "drover.packetEnabled"
         static let debugLogging = "drover.debugLogging"
-        static let disableGPU = "drover.disableGPU"
         static let signingPreference = "drover.signingPreference"
     }
 
     init() {
         hasBundledDefaultPacket = Bundle.main.url(forResource: "drover-packet", withExtension: "bin") != nil
 
-        if defaults.object(forKey: DefaultsKey.packetEnabled) != nil {
+        let prefs = DroverRuntime.readPrefsConf()
+        if let rawPacket = prefs["packet_enabled"] {
+            packetEnabled = (rawPacket != "0")
+        } else if defaults.object(forKey: DefaultsKey.packetEnabled) != nil {
             packetEnabled = defaults.bool(forKey: DefaultsKey.packetEnabled)
         } else {
             packetEnabled = true
         }
 
-        if defaults.object(forKey: DefaultsKey.debugLogging) != nil {
+        if let rawDebug = prefs["debug"] {
+            debugLogging = (rawDebug == "1")
+        } else if defaults.object(forKey: DefaultsKey.debugLogging) != nil {
             debugLogging = defaults.bool(forKey: DefaultsKey.debugLogging)
         } else {
-            debugLogging = true
+            // OFF by default for zero logging overhead and maximum performance.
+            debugLogging = false
         }
 
-        disableGPU = defaults.bool(forKey: DefaultsKey.disableGPU)
         signingPreference = SigningPreference(storageValue: defaults.string(forKey: DefaultsKey.signingPreference))
 
         if let savedApp = defaults.string(forKey: DefaultsKey.selectedAppPath) {
@@ -127,7 +126,7 @@ final class DroverController: ObservableObject {
         }
         updatePacketStatus()
         refreshSigningIdentities()
-        refreshAuxiliaryStatus()
+        refreshInstallAndProfileStatus()
         isInitializing = false
     }
 
@@ -142,6 +141,15 @@ final class DroverController: ObservableObject {
 
     var isMacOS26OrNewer: Bool {
         SigningManager.requiresCertificateByDefault()
+    }
+
+    var primaryActionTitle: String {
+        switch installState {
+        case .notInstalled:
+            return "Install"
+        case .installed(_, let needsReinstall):
+            return needsReinstall ? "Reinstall" : "Save Settings"
+        }
     }
 
     // MARK: - Discovery & Status Refresh
@@ -269,7 +277,7 @@ final class DroverController: ObservableObject {
         if !applications.contains(where: { $0.path == selectedApplicationPath }) {
             selectedApplicationPath = applications.first?.path ?? ""
         }
-        refreshAuxiliaryStatus()
+        refreshInstallAndProfileStatus()
     }
 
     func chooseCustomApplication() {
@@ -337,6 +345,7 @@ final class DroverController: ObservableObject {
         let discovered = SigningManager.discoverIdentities()
         signingIdentities = discovered
         updateSigningSummary()
+        refreshInstallAndProfileStatus()
     }
 
     func updateSigningSummary() {
@@ -371,20 +380,35 @@ final class DroverController: ObservableObject {
         }
     }
 
-    func refreshAuxiliaryStatus() {
-        if let app = selectedApplication {
-            canRevealManagedCopy = DroverRuntime.hasManagedCopy(for: app)
-            hasSeparateProfile = DroverRuntime.hasUserDataDirectory(for: app)
-        } else {
-            canRevealManagedCopy = false
+    func refreshInstallAndProfileStatus() {
+        guard let app = selectedApplication else {
+            installState = .notInstalled
             hasSeparateProfile = false
+            hasBackup = false
+            return
         }
-        hasLaunchLog = FileManager.default.fileExists(atPath: DroverRuntime.launchLogURL.path)
+
+        let bundledShim = Bundle.main.url(forResource: "libdrover", withExtension: "dylib")
+        let bundledLauncher = Bundle.main.url(forResource: "drover-launcher", withExtension: nil)
+        let resolvedIdentity = (try? SigningManager.resolveIdentity(
+            preference: signingPreference,
+            availableIdentities: signingIdentities
+        ))?.identity
+
+        installState = SigningManager.inspectInstallState(
+            for: app,
+            bundledShim: bundledShim,
+            bundledLauncher: bundledLauncher,
+            expectedIdentity: resolvedIdentity,
+            supportDirectory: supportDirectory
+        )
+        hasSeparateProfile = DroverRuntime.hasUserDataDirectory(for: app)
+        hasBackup = DroverRuntime.hasBackup(for: app)
     }
 
-    // MARK: - Launch Flow (With 1-Click Quit & Launch)
+    // MARK: - Install / Save Settings / Uninstall / Open Discord
 
-    func prepareAndLaunch(quitRunningIfNeeded: Bool = false) {
+    func installOrUpdate(forceReinstall: Bool = false, quitRunningIfNeeded: Bool = false) {
         guard !busy else { return }
 
         guard let application = selectedApplication else {
@@ -404,20 +428,142 @@ final class DroverController: ObservableObject {
             setStatus("The bundled network shim (libdrover.dylib) is missing. Rebuild Discord Drover with Scripts/build-app.sh.", kind: .error)
             return
         }
+        guard let bundledLauncher = Bundle.main.url(forResource: "drover-launcher", withExtension: nil) else {
+            setStatus("The bundled launcher (drover-launcher) is missing. Rebuild Discord Drover with Scripts/build-app.sh.", kind: .error)
+            return
+        }
         let bundledPacket = Bundle.main.url(forResource: "drover-packet", withExtension: "bin")
 
+        refreshInstallAndProfileStatus()
+        let needsFullPatch = forceReinstall || !installState.isInstalled || installState.needsReinstall
         let runningApps = matchingRunningApplications(for: application)
-        if !runningApps.isEmpty && !quitRunningIfNeeded {
+
+        if needsFullPatch && !runningApps.isEmpty && !quitRunningIfNeeded {
+            let isReinstall = forceReinstall || installState.isInstalled
             runningDiscordName = application.name
-            showRunningDiscordPrompt = true
+            pendingRunningAction = .install(forceReinstall: isReinstall)
             setStatus(
-                "\(application.name) is already open. Click \"Quit \(application.name) & Launch\" to restart it with Drover.",
+                "\(application.name) is currently running. Click \"Quit \(application.name) & \(isReinstall ? "Reinstall" : "Install")\" to update it safely.",
                 kind: .warning
             )
             return
         }
 
-        showRunningDiscordPrompt = false
+        pendingRunningAction = nil
+        busy = true
+        status = ""
+        statusKind = .neutral
+
+        let isDiscordCurrentlyRunning = !runningApps.isEmpty
+
+        Task {
+            if needsFullPatch && isDiscordCurrentlyRunning {
+                busyMessage = "Quitting \(application.name)..."
+                let terminated = await terminateRunningApplications(for: application)
+                guard terminated else {
+                    busy = false
+                    busyMessage = ""
+                    setStatus(
+                        "\(application.name) did not quit automatically. Please press Cmd+Q in \(application.name) and try again.",
+                        kind: .error
+                    )
+                    return
+                }
+            }
+
+            if !needsFullPatch && isDiscordCurrentlyRunning {
+                // Verify signature off the main thread before allowing the fast path while Discord is running.
+                busyMessage = "Verifying existing installation..."
+                let sigValid = await Task.detached(priority: .userInitiated) {
+                    SigningManager.verifyDeepStrictSignature(of: application.url)
+                }.value
+                if !sigValid {
+                    busy = false
+                    busyMessage = ""
+                    runningDiscordName = application.name
+                    pendingRunningAction = .install(forceReinstall: true)
+                    setStatus(
+                        "\(application.name) needs a full reinstall, and is currently running. Click \"Quit \(application.name) & Reinstall\" to continue.",
+                        kind: .warning
+                    )
+                    return
+                }
+            }
+
+            let legacyManagedInUse = hasRunningProcessInsideLegacyManaged()
+            busyMessage = needsFullPatch ? "Installing Drover into \(application.name)..." : "Saving settings..."
+
+            let updateProgress: @Sendable (String) -> Void = { [weak self] step in
+                Task { @MainActor in
+                    if self?.busy == true {
+                        self?.busyMessage = step
+                    }
+                }
+            }
+
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try DroverRuntime.install(
+                        application: application,
+                        settings: settings,
+                        bundledShim: bundledShim,
+                        bundledLauncher: bundledLauncher,
+                        bundledPacket: bundledPacket,
+                        forceReinstall: forceReinstall,
+                        canRemoveLegacyManaged: !legacyManagedInUse,
+                        progress: updateProgress
+                    )
+                }.value
+
+                refreshSigningIdentities()
+                updatePacketStatus()
+                refreshInstallAndProfileStatus()
+
+                var finalMessage = result.message
+                if result.wasFastPath && !matchingRunningApplications(for: application).isEmpty {
+                    finalMessage += " Restart \(application.name) if you changed proxy settings."
+                }
+                if let warning = result.warning {
+                    finalMessage += "\n\(warning)"
+                }
+                setStatus(finalMessage, kind: .success)
+            } catch let error as DroverError {
+                refreshSigningIdentities()
+                refreshInstallAndProfileStatus()
+                if error.isSigningCertificateRequired {
+                    needsSigningCertificate = true
+                }
+                setStatus(error.localizedDescription, kind: .error)
+            } catch {
+                refreshInstallAndProfileStatus()
+                setStatus(error.localizedDescription, kind: .error)
+            }
+
+            busy = false
+            busyMessage = ""
+        }
+    }
+
+    func uninstall(quitRunningIfNeeded: Bool = false) {
+        guard !busy else { return }
+
+        guard let application = selectedApplication else {
+            setStatus("Select a Discord application first.", kind: .error)
+            return
+        }
+
+        let runningApps = matchingRunningApplications(for: application)
+        if !runningApps.isEmpty && !quitRunningIfNeeded {
+            runningDiscordName = application.name
+            pendingRunningAction = .uninstall
+            setStatus(
+                "\(application.name) is currently running. Click \"Quit \(application.name) & Uninstall\" to restore the original app.",
+                kind: .warning
+            )
+            return
+        }
+
+        pendingRunningAction = nil
         busy = true
         status = ""
         statusKind = .neutral
@@ -437,7 +583,7 @@ final class DroverController: ObservableObject {
                 }
             }
 
-            busyMessage = "Preparing \(application.name)..."
+            busyMessage = "Restoring original \(application.name)..."
             let updateProgress: @Sendable (String) -> Void = { [weak self] step in
                 Task { @MainActor in
                     if self?.busy == true {
@@ -445,34 +591,16 @@ final class DroverController: ObservableObject {
                     }
                 }
             }
+
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try DroverRuntime.prepareAndLaunch(
-                        application: application,
-                        settings: settings,
-                        bundledShim: bundledShim,
-                        bundledPacket: bundledPacket,
-                        progress: updateProgress
-                    )
+                let message = try await Task.detached(priority: .userInitiated) {
+                    try DroverRuntime.uninstall(application: application, progress: updateProgress)
                 }.value
 
-                refreshSigningIdentities()
-                updatePacketStatus()
-                refreshAuxiliaryStatus()
-                if let warning = result.warning {
-                    setStatus("\(result.message)\n\(warning)", kind: .success)
-                } else {
-                    setStatus(result.message, kind: .success)
-                }
-            } catch let error as DroverError {
-                refreshSigningIdentities()
-                refreshAuxiliaryStatus()
-                if error.isSigningCertificateRequired {
-                    needsSigningCertificate = true
-                }
-                setStatus(error.localizedDescription, kind: .error)
+                refreshInstallAndProfileStatus()
+                setStatus(message, kind: .success)
             } catch {
-                refreshAuxiliaryStatus()
+                refreshInstallAndProfileStatus()
                 setStatus(error.localizedDescription, kind: .error)
             }
 
@@ -481,11 +609,40 @@ final class DroverController: ObservableObject {
         }
     }
 
+    func proceedWithPendingRunningAction() {
+        guard let action = pendingRunningAction else { return }
+        switch action {
+        case .install(let forceReinstall):
+            installOrUpdate(forceReinstall: forceReinstall, quitRunningIfNeeded: true)
+        case .uninstall:
+            uninstall(quitRunningIfNeeded: true)
+        }
+    }
+
     func dismissRunningDiscordPrompt() {
-        showRunningDiscordPrompt = false
+        pendingRunningAction = nil
         if statusKind == .warning {
             status = ""
             statusKind = .neutral
+        }
+    }
+
+    func openDiscord() {
+        guard let app = selectedApplication else {
+            setStatus("Select a Discord application first.", kind: .error)
+            return
+        }
+
+        let configuration = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.openApplication(at: app.url, configuration: configuration) { [weak self] _, error in
+            let errorMessage = error?.localizedDescription
+            Task { @MainActor in
+                if let errorMessage {
+                    self?.setStatus("Could not open \(app.name): \(errorMessage)", kind: .error)
+                } else {
+                    self?.setStatus("Opened \(app.name). You can close Discord Drover now.", kind: .success)
+                }
+            }
         }
     }
 
@@ -510,8 +667,9 @@ final class DroverController: ObservableObject {
                     signingPreference = .automatic
                 }
                 updateSigningSummary()
+                refreshInstallAndProfileStatus()
                 setStatus(
-                    "Created and trusted \"\(identity.name)\". Click Launch Discord to continue.",
+                    "Created and trusted \"\(identity.name)\". Click \(primaryActionTitle) to continue.",
                     kind: .success
                 )
             } catch {
@@ -548,6 +706,7 @@ final class DroverController: ObservableObject {
             try data.write(to: destination, options: .atomic)
             packetEnabled = true
             updatePacketStatus()
+            persistPrefsConfIfInstalled()
             setStatus("Imported custom UDP packet (\(data.count) bytes). It is read live on every new voice connection.", kind: .success)
         } catch {
             setStatus("Could not import the packet file: \(error.localizedDescription)", kind: .error)
@@ -568,6 +727,7 @@ final class DroverController: ObservableObject {
             try FileManager.default.copyItem(at: bundledPacket, to: destination)
             packetEnabled = true
             updatePacketStatus()
+            persistPrefsConfIfInstalled()
             setStatus("Restored the built-in UDP voice packet.", kind: .success)
         } catch {
             setStatus("Could not restore the built-in packet: \(error.localizedDescription)", kind: .error)
@@ -578,31 +738,15 @@ final class DroverController: ObservableObject {
         try? FileManager.default.removeItem(at: DroverRuntime.packetFileURL)
         packetEnabled = false
         updatePacketStatus()
+        persistPrefsConfIfInstalled()
         setStatus("Disabled and removed the UDP packet file.", kind: .neutral)
     }
 
     // MARK: - Maintenance & Diagnostics
 
-    func showManagedCopyInFinder() {
-        guard let app = selectedApplication,
-              let managedURL = DroverRuntime.managedApplicationURL(for: app) else {
-            setStatus("No prepared Discord copy exists yet. Click Launch Discord first.", kind: .error)
-            return
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([managedURL])
-        setStatus("Selected the prepared \(app.name) copy in Finder.", kind: .neutral)
-    }
-
-    func openLaunchLog() {
-        let logURL = DroverRuntime.launchLogURL
-        if FileManager.default.fileExists(atPath: logURL.path) {
-            NSWorkspace.shared.open(logURL)
-        } else if FileManager.default.fileExists(atPath: supportDirectory.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([supportDirectory])
-            setStatus("No launch log exists yet. Launch Discord once to generate it.", kind: .neutral)
-        } else {
-            setStatus("No launch log exists yet. Launch Discord once to generate it.", kind: .neutral)
-        }
+    func openSupportFolder() {
+        try? FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(supportDirectory)
     }
 
     func copyDiagnostics() {
@@ -618,10 +762,18 @@ final class DroverController: ObservableObject {
         #endif
 
         let selectedSummary: String
+        let installConfigSummary: String
         if let app = selectedApplication {
             selectedSummary = "\(app.name) (\(app.version ?? "unknown"), \(app.engine.displayName), profile=\(app.profileKey)) at \(app.path)"
+            let conf = SigningManager.readInstallConfig(in: app.url)
+            if conf.isEmpty {
+                installConfigSummary = "None"
+            } else {
+                installConfigSummary = conf.keys.sorted().map { "\($0)=\(conf[$0] ?? "")" }.joined(separator: ", ")
+            }
         } else {
             selectedSummary = "None detected"
+            installConfigSummary = "None"
         }
 
         let proxySummary: String
@@ -635,47 +787,29 @@ final class DroverController: ObservableObject {
             ? "None"
             : signingIdentities.map { "  - [\($0.kind.categoryLabel)] \($0.name) (\($0.hash.prefix(8))...)" }.joined(separator: "\n")
 
-        let logTail = DroverRuntime.readLogTail(maxLines: 40) ?? "(no launch log yet)"
-
         let report = """
         === Discord Drover macOS Diagnostics ===
         App Version: \(appVersion) (\(appBuild))
         macOS Version: \(SigningManager.currentMacOSVersionString)
         Architecture: \(arch)
         Selected Discord: \(selectedSummary)
+        Install State: \(installState.badgeText)
+        Install Config: \(installConfigSummary)
+        Stock Backup Present: \(hasBackup)
+        Separate Profile Present: \(hasSeparateProfile)
         Mode: \(proxySummary)
         UDP Packet: \(packetStatus.summaryText)
+        Debug Logging: \(debugLogging)
         Signing Preference: \(signingPreference.storageValue)
         Resolved Signing: \(resolvedSigningSummary)
-        Disable GPU: \(disableGPU)
-        Debug Logging: \(debugLogging)
-        Managed Copy Present: \(canRevealManagedCopy)
-        Separate Profile Present: \(hasSeparateProfile)
+        Support Directory: \(supportDirectory.path)
         Available Code-Signing Identities:
         \(identitiesText)
-
-        --- Recent discord-launch.log ---
-        \(logTail)
         """
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
         setStatus("Copied privacy-safe diagnostics to clipboard (proxy passwords redacted).", kind: .success)
-    }
-
-    func removeManagedCopy() {
-        guard !busy else { return }
-        if let app = selectedApplication, !matchingRunningApplications(for: app).isEmpty {
-            setStatus("Quit \(app.name) before removing the managed copy.", kind: .warning)
-            return
-        }
-        do {
-            try DroverRuntime.removeManagedCopies()
-            refreshAuxiliaryStatus()
-            setStatus("Removed the managed Discord copy. Your original app in /Applications was untouched.", kind: .success)
-        } catch {
-            setStatus("Could not remove the managed copy: \(error.localizedDescription)", kind: .error)
-        }
     }
 
     func resetSeparateProfile() {
@@ -690,8 +824,8 @@ final class DroverController: ObservableObject {
         }
         do {
             try DroverRuntime.removeUserDataDirectory(for: app)
-            refreshAuxiliaryStatus()
-            setStatus("Reset the separate Drover profile for \(app.name). You will sign in to Discord again on next launch.", kind: .success)
+            refreshInstallAndProfileStatus()
+            setStatus("Reset the separate Drover profile for \(app.name). You will sign in to Discord again on next open.", kind: .success)
         } catch {
             setStatus("Could not reset the separate profile: \(error.localizedDescription)", kind: .error)
         }
@@ -702,12 +836,8 @@ final class DroverController: ObservableObject {
     private func matchingRunningApplications(for application: DiscordApplication) -> [NSRunningApplication] {
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let sourcePath = application.url.standardizedFileURL.path
-        let managedURL = DroverRuntime.expectedManagedApplicationURL(for: application)
-        let managedPath = managedURL.standardizedFileURL.path
         let userDataURL = DroverRuntime.userDataDirectoryURL(for: application)
-
         let sourceResolvedPrefix = application.url.resolvingSymlinksInPath().path + "/"
-        let managedResolvedPrefix = managedURL.resolvingSymlinksInPath().path + "/"
         let userDataResolvedPrefix = userDataURL.resolvingSymlinksInPath().path + "/"
 
         return NSWorkspace.shared.runningApplications.filter { running in
@@ -718,15 +848,31 @@ final class DroverController: ObservableObject {
                 return true
             }
             if let runningPath = running.bundleURL?.standardizedFileURL.path,
-               runningPath == sourcePath || runningPath == managedPath {
+               runningPath == sourcePath {
                 return true
             }
             if let exePath = running.executableURL?.resolvingSymlinksInPath().path {
-                if exePath.hasPrefix(sourceResolvedPrefix) ||
-                    exePath.hasPrefix(managedResolvedPrefix) ||
-                    exePath.hasPrefix(userDataResolvedPrefix) {
+                if exePath.hasPrefix(sourceResolvedPrefix) || exePath.hasPrefix(userDataResolvedPrefix) {
                     return true
                 }
+            }
+            return false
+        }
+    }
+
+    private func hasRunningProcessInsideLegacyManaged() -> Bool {
+        let legacyManaged = DroverRuntime.legacyManagedRootURL
+        guard FileManager.default.fileExists(atPath: legacyManaged.path) else {
+            return false
+        }
+        let prefix = legacyManaged.resolvingSymlinksInPath().path + "/"
+        return NSWorkspace.shared.runningApplications.contains { running in
+            guard !running.isTerminated else { return false }
+            if let bundlePath = running.bundleURL?.resolvingSymlinksInPath().path, bundlePath.hasPrefix(prefix) {
+                return true
+            }
+            if let exePath = running.executableURL?.resolvingSymlinksInPath().path, exePath.hasPrefix(prefix) {
+                return true
             }
             return false
         }
@@ -770,7 +916,6 @@ final class DroverController: ObservableObject {
                 password: "",
                 packetEnabled: packetEnabled,
                 debugLogging: debugLogging,
-                disableGPU: disableGPU,
                 signingPreference: signingPreference
             )
         }
@@ -797,9 +942,13 @@ final class DroverController: ObservableObject {
             password: validPassword,
             packetEnabled: packetEnabled,
             debugLogging: debugLogging,
-            disableGPU: disableGPU,
             signingPreference: signingPreference
         )
+    }
+
+    private func persistPrefsConfIfInstalled() {
+        guard installState.isInstalled else { return }
+        try? DroverRuntime.writePrefsConf(packetEnabled: packetEnabled, debugLogging: debugLogging)
     }
 
     private func loadProxySettingsFromINI() {
@@ -879,7 +1028,7 @@ final class DroverController: ObservableObject {
     }
 }
 
-// MARK: - Background Runtime Operations
+// MARK: - Background In-Place Installer / Uninstaller Runtime
 
 enum DroverRuntime {
     static let supportDirectory: URL = FileManager.default.urls(
@@ -891,33 +1040,41 @@ enum DroverRuntime {
         supportDirectory.appendingPathComponent("drover.ini")
     }
 
+    static var prefsConfURL: URL {
+        supportDirectory.appendingPathComponent("drover-prefs.conf")
+    }
+
     static var packetFileURL: URL {
         supportDirectory.appendingPathComponent("drover-packet.bin")
     }
 
-    static var launchLogURL: URL {
-        supportDirectory.appendingPathComponent("discord-launch.log")
-    }
-
-    static var managedRootURL: URL {
-        supportDirectory.appendingPathComponent("Managed", isDirectory: true)
+    static var backupsRootURL: URL {
+        supportDirectory.appendingPathComponent("Backups", isDirectory: true)
     }
 
     static var userDataRootURL: URL {
         supportDirectory.appendingPathComponent("UserData", isDirectory: true)
     }
 
-    static func expectedManagedApplicationURL(for application: DiscordApplication) -> URL {
-        managedRootURL.appendingPathComponent(application.managedBundleName, isDirectory: true)
+    static var entitlementsDirectoryURL: URL {
+        supportDirectory.appendingPathComponent("Entitlements", isDirectory: true)
     }
 
-    static func managedApplicationURL(for application: DiscordApplication) -> URL? {
-        let managed = expectedManagedApplicationURL(for: application)
-        return FileManager.default.fileExists(atPath: managed.path) ? managed : nil
+    static var stagingRootURL: URL {
+        supportDirectory.appendingPathComponent("Staging", isDirectory: true)
     }
 
-    static func hasManagedCopy(for application: DiscordApplication) -> Bool {
-        managedApplicationURL(for: application) != nil
+    /// Obsolete v1.x managed copy directory (cleaned up safely on v2 install while preserving `UserData/`).
+    static var legacyManagedRootURL: URL {
+        supportDirectory.appendingPathComponent("Managed", isDirectory: true)
+    }
+
+    static func backupApplicationURL(for application: DiscordApplication) -> URL {
+        backupsRootURL.appendingPathComponent(application.profileKey + ".app", isDirectory: true)
+    }
+
+    static func hasBackup(for application: DiscordApplication) -> Bool {
+        FileManager.default.fileExists(atPath: backupApplicationURL(for: application).path)
     }
 
     static func userDataDirectoryURL(for application: DiscordApplication) -> URL {
@@ -928,12 +1085,6 @@ enum DroverRuntime {
         FileManager.default.fileExists(atPath: userDataDirectoryURL(for: application).path)
     }
 
-    static func removeManagedCopies() throws {
-        if FileManager.default.fileExists(atPath: managedRootURL.path) {
-            try FileManager.default.removeItem(at: managedRootURL)
-        }
-    }
-
     static func removeUserDataDirectory(for application: DiscordApplication) throws {
         let dir = userDataDirectoryURL(for: application)
         if FileManager.default.fileExists(atPath: dir.path) {
@@ -941,111 +1092,216 @@ enum DroverRuntime {
         }
     }
 
-    static func readLogTail(maxLines: Int) -> String? {
-        guard let contents = try? String(contentsOf: launchLogURL, encoding: .utf8) else {
-            return nil
+    static func readPrefsConf() -> [String: String] {
+        guard let text = try? String(contentsOf: prefsConfURL, encoding: .utf8) else {
+            return [:]
         }
-        let trimmed = contents.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let lines = trimmed.split(whereSeparator: \.isNewline).map(String.init)
-        return lines.suffix(maxLines).joined(separator: "\n")
+        var values: [String: String] = [:]
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
+                continue
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                values[key] = value
+            }
+        }
+        return values
     }
 
-    static func prepareAndLaunch(
+    static func writePrefsConf(packetEnabled: Bool, debugLogging: Bool) throws {
+        try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+        let content = "packet_enabled=\(packetEnabled ? 1 : 0)\ndebug=\(debugLogging ? 1 : 0)\n"
+        try content.write(to: prefsConfURL, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: - In-Place Install / Settings Update
+
+    static func install(
         application: DiscordApplication,
         settings: LaunchSettings,
         bundledShim: URL,
+        bundledLauncher: URL,
         bundledPacket: URL?,
+        forceReinstall: Bool,
+        canRemoveLegacyManaged: Bool,
         progress: @escaping @Sendable (String) -> Void
-    ) throws -> LaunchResult {
+    ) throws -> InstallResult {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
-        // 1. Write drover.ini
+        // 1. Write mutable user config outside the app bundle (so future settings changes need zero re-signing)
         let iniContents = "[drover]\nproxy = \(settings.iniProxyValue)\n"
         try iniContents.write(to: configurationFileURL, atomically: true, encoding: .utf8)
+        try writePrefsConf(packetEnabled: settings.packetEnabled, debugLogging: settings.debugLogging)
 
-        // 2. Ensure bundled default packet is seeded when enabled and not yet on disk
+        // 2. Seed built-in drover-packet.bin on first run when enabled
         if settings.packetEnabled,
            !fileManager.fileExists(atPath: packetFileURL.path),
            let bundledPacket {
             try fileManager.copyItem(at: bundledPacket, to: packetFileURL)
         }
 
-        // 3. Resolve code-signing identity
+        // 3. Ensure entitlements files exist (also used at runtime by DroverShim for downloaded Phoenix children)
+        let entitlements = try SigningManager.ensureEntitlementsFiles(in: entitlementsDirectoryURL)
+
+        // 4. Resolve signing identity
         progress("Checking code-signing certificate...")
         let resolution = try SigningManager.resolveIdentity(preference: settings.signingPreference)
 
-        // 4. Install and sign libdrover.dylib with the EXACT SAME identity as the managed Discord bundle
-        progress("Signing network shim...")
-        let installedShim = supportDirectory.appendingPathComponent("libdrover.dylib")
-        if fileManager.fileExists(atPath: installedShim.path) {
-            try fileManager.removeItem(at: installedShim)
-        }
-        try fileManager.copyItem(at: bundledShim, to: installedShim)
-        SigningManager.clearQuarantine(from: installedShim)
-        try SigningManager.signShim(installedShim, identity: resolution.identity)
-
-        // 5. Ensure entitlements plists exist on disk (also passed to shim for runtime Phoenix child re-signing)
-        let entitlementsDir = supportDirectory.appendingPathComponent("Entitlements", isDirectory: true)
-        let entitlements = try SigningManager.ensureEntitlementsFiles(in: entitlementsDir)
-
-        // 6. Prepare or reuse Managed/<AppName>.app based on full rebuild marker
-        try fileManager.createDirectory(at: managedRootURL, withIntermediateDirectories: true)
-        let managedApp = expectedManagedApplicationURL(for: application)
-        let markerURL = managedRootURL.appendingPathComponent(application.managedBundleName + ".drover-marker")
-        let expectedMarker = try SigningManager.rebuildMarker(
-            for: application.url,
-            identity: resolution.identity,
-            bundledShim: bundledShim
-        )
-        let installedMarker = try? String(contentsOf: markerURL, encoding: .utf8)
-
-        let managedExecutableName = SigningManager.readInfoPlist(of: managedApp)?["CFBundleExecutable"] as? String
-        let managedExecutableExists = managedExecutableName.map {
-            fileManager.isExecutableFile(
-                atPath: managedApp
-                    .appendingPathComponent("Contents/MacOS", isDirectory: true)
-                    .appendingPathComponent($0)
-                    .path
+        // 5. Check FAST PATH: already installed with matching shim/launcher hashes, matching identity, and valid signature
+        if !forceReinstall {
+            let state = SigningManager.inspectInstallState(
+                for: application,
+                bundledShim: bundledShim,
+                bundledLauncher: bundledLauncher,
+                expectedIdentity: resolution.identity,
+                supportDirectory: supportDirectory
             )
-        } ?? false
+            if case .installed(_, let needsReinstall) = state,
+               !needsReinstall,
+               SigningManager.verifyDeepStrictSignature(of: application.url) {
+                let userDataURL = userDataDirectoryURL(for: application)
+                try fileManager.createDirectory(at: userDataURL, withIntermediateDirectories: true)
+                try SigningManager.resignDownloadedBinariesIfNeeded(
+                    in: userDataURL,
+                    identity: resolution.identity,
+                    entitlementsURL: entitlements.full,
+                    progress: progress
+                )
+                cleanupLegacyManagedIfSafe(canRemove: canRemoveLegacyManaged)
+                return InstallResult(
+                    message: "Settings saved for \(application.name) (\(settings.mode.fullDisplayName)).",
+                    warning: resolution.warning,
+                    wasFastPath: true
+                )
+            }
+        }
 
-        if installedMarker != expectedMarker || !fileManager.fileExists(atPath: managedApp.path) || !managedExecutableExists {
-            // Remove marker first so a canceled or interrupted build never looks complete.
-            try? fileManager.removeItem(at: markerURL)
-            if fileManager.fileExists(atPath: managedApp.path) {
-                try fileManager.removeItem(at: managedApp)
+        // 6. FULL IN-PLACE INSTALL / REINSTALL PATH
+        guard let executableName = SigningManager.readInfoPlist(of: application.url)?["CFBundleExecutable"] as? String,
+              !executableName.isEmpty else {
+            throw DroverError.message("The selected \(application.name) bundle does not declare CFBundleExecutable.")
+        }
+
+        let targetExeURL = application.url
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent(executableName)
+        guard fileManager.fileExists(atPath: targetExeURL.path) else {
+            throw DroverError.message("The executable inside \(application.name) is missing.")
+        }
+
+        let targetIsStock = !SigningManager.isDroverLauncherBinary(targetExeURL)
+        let backupURL = backupApplicationURL(for: application)
+
+        // Save zero-cost APFS clone backup whenever installing over an unmodified stock Discord app
+        if targetIsStock {
+            progress("Saving instant backup of unmodified \(application.name)...")
+            try SigningManager.cloneBundle(from: application.url, to: backupURL)
+
+            let backupExeURL = backupURL
+                .appendingPathComponent("Contents/MacOS", isDirectory: true)
+                .appendingPathComponent(executableName)
+            guard fileManager.isExecutableFile(atPath: backupExeURL.path),
+                  !SigningManager.isDroverLauncherBinary(backupExeURL) else {
+                throw DroverError.message("Backup verification failed before patching \(application.name). Your app was not modified.")
+            }
+        }
+
+        let shimHash = try SigningManager.sha256Hex(of: bundledShim)
+        let launcherHash = try SigningManager.sha256Hex(of: bundledLauncher)
+
+        let parentDir = application.url.deletingLastPathComponent()
+        let canStageAndSwapDirectly =
+            fileManager.isWritableFile(atPath: parentDir.path) &&
+            fileManager.isWritableFile(atPath: application.url.path)
+
+        if canStageAndSwapDirectly {
+            // Stage via zero-cost APFS clone next to target so canceled/failed codesign never corrupts Discord.app.
+            let stagedApp = parentDir.appendingPathComponent(
+                ".\(application.url.lastPathComponent).drover-stage-\(UUID().uuidString)",
+                isDirectory: true
+            )
+            let oldApp = parentDir.appendingPathComponent(
+                ".\(application.url.lastPathComponent).drover-old-\(UUID().uuidString)",
+                isDirectory: true
+            )
+            defer {
+                if fileManager.fileExists(atPath: stagedApp.path) {
+                    try? fileManager.removeItem(at: stagedApp)
+                }
             }
 
-            progress("Copying \(application.name) to private managed folder...")
-            try SigningManager.copyBundleUsingDitto(from: application.url, to: managedApp)
-            SigningManager.clearQuarantine(from: managedApp)
+            progress("Preparing \(application.name)...")
+            try SigningManager.cloneBundle(from: application.url, to: stagedApp)
 
-            try SigningManager.resignApplicationInsideOut(
-                managedApp,
+            try patchAndSignBundleInPlace(
+                bundleURL: stagedApp,
+                executableName: executableName,
+                profileKey: application.profileKey,
                 identity: resolution.identity,
-                entitlementsDirectory: entitlementsDir,
+                bundledShim: bundledShim,
+                bundledLauncher: bundledLauncher,
+                shimHash: shimHash,
+                launcherHash: launcherHash,
                 progress: progress
             )
 
-            try expectedMarker.write(to: markerURL, atomically: true, encoding: .utf8)
+            try fileManager.moveItem(at: application.url, to: oldApp)
+            do {
+                try fileManager.moveItem(at: stagedApp, to: application.url)
+            } catch {
+                try? fileManager.moveItem(at: oldApp, to: application.url)
+                throw DroverError.message("Could not update \(application.name): \(error.localizedDescription)")
+            }
+            try? fileManager.removeItem(at: oldApp)
+        } else if SigningManager.isBundleDirectlyWritable(application.url) {
+            try patchAndSignBundleInPlace(
+                bundleURL: application.url,
+                executableName: executableName,
+                profileKey: application.profileKey,
+                identity: resolution.identity,
+                bundledShim: bundledShim,
+                bundledLauncher: bundledLauncher,
+                shimHash: shimHash,
+                launcherHash: launcherHash,
+                progress: progress
+            )
+        } else {
+            // Target bundle is owned by another user / root (e.g. MDM /Applications):
+            // Stage & sign under user ownership (so user's login.keychain-db is accessible to codesign),
+            // then atomically swap into place with a single macOS administrator prompt.
+            try fileManager.createDirectory(at: stagingRootURL, withIntermediateDirectories: true)
+            let stagingDir = stagingRootURL.appendingPathComponent("install-\(UUID().uuidString)", isDirectory: true)
+            try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            defer {
+                try? fileManager.removeItem(at: stagingDir)
+            }
+
+            let stagedApp = stagingDir.appendingPathComponent(application.url.lastPathComponent, isDirectory: true)
+            progress("Preparing staged copy of \(application.name)...")
+            try SigningManager.cloneBundle(from: application.url, to: stagedApp)
+
+            try patchAndSignBundleInPlace(
+                bundleURL: stagedApp,
+                executableName: executableName,
+                profileKey: application.profileKey,
+                identity: resolution.identity,
+                bundledShim: bundledShim,
+                bundledLauncher: bundledLauncher,
+                shimHash: shimHash,
+                launcherHash: launcherHash,
+                progress: progress
+            )
+
+            progress("Requesting administrator permission to update \(application.name)...")
+            try swapBundleWithElevation(stagedBundle: stagedApp, targetBundle: application.url)
         }
 
-        SigningManager.clearQuarantine(from: managedApp)
-
-        // 7. Locate managed executable
-        guard let executableName = SigningManager.readInfoPlist(of: managedApp)?["CFBundleExecutable"] as? String else {
-            throw DroverError.message("The selected \(application.name) bundle does not declare CFBundleExecutable.")
-        }
-        let executableURL = managedApp
-            .appendingPathComponent("Contents/MacOS", isDirectory: true)
-            .appendingPathComponent(executableName)
-        guard fileManager.isExecutableFile(atPath: executableURL.path) else {
-            throw DroverError.message("The \(application.name) executable is missing or cannot be run.")
-        }
-
-        // 8. Create separate per-version UserData directory and re-sign any downloaded Phoenix/media binaries inside it
+        // 7. Create per-version UserData folder and re-sign any existing downloaded Phoenix/media binaries inside it
         let userDataURL = userDataDirectoryURL(for: application)
         try fileManager.createDirectory(at: userDataURL, withIntermediateDirectories: true)
         try SigningManager.resignDownloadedBinariesIfNeeded(
@@ -1055,122 +1311,232 @@ enum DroverRuntime {
             progress: progress
         )
 
-        // 9. Build launch environment (including propagation vars for Phoenix / child binaries)
-        var environment = ProcessInfo.processInfo.environment
-        environment["DYLD_INSERT_LIBRARIES"] = installedShim.path
-        environment["DROVER_CONFIG_DIR"] = supportDirectory.path
-        environment["DISCORD_USER_DATA_DIR"] = userDataURL.path
-        environment["DROVER_MANAGED_ROOT"] = managedApp.path
-        environment["DROVER_SIGNING_IDENTITY"] = resolution.identity.hash
-        environment["DROVER_ENTITLEMENTS_PATH"] = entitlements.full.path
+        // 8. Remove obsolete v1.x Managed/ folder if unused
+        cleanupLegacyManagedIfSafe(canRemove: canRemoveLegacyManaged)
 
-        if !settings.packetEnabled {
-            environment["DROVER_PACKET_PATH"] = "NONE"
-        } else {
-            environment.removeValue(forKey: "DROVER_PACKET_PATH")
-        }
-
-        if settings.debugLogging {
-            environment["DROVER_DEBUG"] = "1"
-        } else {
-            environment.removeValue(forKey: "DROVER_DEBUG")
-        }
-
-        if let proxy = settings.environmentProxy {
-            environment["http_proxy"] = proxy
-            environment["https_proxy"] = proxy
-            environment["HTTP_PROXY"] = proxy
-            environment["HTTPS_PROXY"] = proxy
-            environment.removeValue(forKey: "no_proxy")
-            environment.removeValue(forKey: "NO_PROXY")
-        } else {
-            environment.removeValue(forKey: "http_proxy")
-            environment.removeValue(forKey: "https_proxy")
-            environment.removeValue(forKey: "HTTP_PROXY")
-            environment.removeValue(forKey: "HTTPS_PROXY")
-        }
-
-        // 10. Build CLI arguments (Chromium flags only for Electron bundles; Phoenix/Native uses env + system proxy hooks)
-        var arguments: [String] = []
-        if application.engine == .electron {
-            arguments.append("--user-data-dir=\(userDataURL.path)")
-            if let chromeProxy = settings.chromeProxyArgument {
-                arguments.append("--proxy-server=\(chromeProxy)")
-            }
-            if settings.disableGPU {
-                arguments.append("--disable-gpu")
-            }
-        }
-
-        // 11. Prepare launch log & start Discord
-        let timestamp = ISO8601DateFormatter().string(from: Date())
-        let logHeader = """
-        [Discord Drover] Launch at \(timestamp)
-        [Discord Drover] App: \(application.name) (\(application.version ?? "unknown"))
-        [Discord Drover] Engine: \(application.engine.displayName)
-        [Discord Drover] Profile: \(application.profileKey)
-        [Discord Drover] Mode: \(settings.redactedSummary)
-        [Discord Drover] Signing: \(resolution.identity.shortDisplayName)
-        [Discord Drover] UserData: \(userDataURL.path)
-        [Discord Drover] ManagedRoot: \(managedApp.path)
-        [Discord Drover] Packet: \(settings.packetEnabled ? packetFileURL.path : "NONE")
-        [Discord Drover] Args: \(arguments.isEmpty ? "(none)" : arguments.joined(separator: " "))
-        ---
-        """
-        try (logHeader + "\n").write(to: launchLogURL, atomically: true, encoding: .utf8)
-
-        let logHandle = try FileHandle(forWritingTo: launchLogURL)
-        defer { try? logHandle.close() }
-        try logHandle.seekToEnd()
-
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = arguments
-        process.environment = environment
-        process.currentDirectoryURL = managedApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = logHandle
-        process.standardError = logHandle
-
-        progress("Launching \(application.name)...")
-        try process.run()
-
-        // Monitor briefly to detect immediate startup / code-signing / Gatekeeper failures.
-        for _ in 0..<20 {
-            if !process.isRunning {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        try? logHandle.synchronize()
-
-        guard process.isRunning else {
-            let reasonDetail: String
-            if process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL {
-                reasonDetail =
-                    "\(application.name) was stopped by macOS security (SIGKILL / code signature check). " +
-                    "Make sure your signing certificate is trusted for Code Signing, or open Advanced & Troubleshooting -> Create Local Certificate (or install an Apple Development certificate)."
-            } else {
-                reasonDetail =
-                    "\(application.name) exited immediately (status \(process.terminationStatus)). " +
-                    "Open Advanced & Troubleshooting -> Show Prepared Discord in Finder; if macOS blocked it, Control-click it, choose Open, quit Discord, and launch here again."
-            }
-            let tail = readLogTail(maxLines: 12)
-            let logSnippet = tail.map { "\n\nRecent log:\n\($0)" } ?? ""
-            throw DroverError.message(reasonDetail + logSnippet)
-        }
-
-        let successMessage: String
-        if settings.mode == .direct {
-            successMessage = "\(application.name) launched in Direct mode with UDP voice handling active."
-        } else {
-            successMessage = "\(application.name) launched through \(settings.mode.fullDisplayName) with UDP voice handling active."
-        }
-
-        return LaunchResult(
-            message: successMessage,
+        return InstallResult(
+            message: "Installed! Open \(application.name) normally from your Dock or Applications — you can close Discord Drover now.",
             warning: resolution.warning,
-            signingIdentityName: resolution.identity.shortDisplayName
+            wasFastPath: false
         )
+    }
+
+    private static func patchAndSignBundleInPlace(
+        bundleURL: URL,
+        executableName: String,
+        profileKey: String,
+        identity: SigningIdentity,
+        bundledShim: URL,
+        bundledLauncher: URL,
+        shimHash: String,
+        launcherHash: String,
+        progress: @escaping @Sendable (String) -> Void
+    ) throws {
+        let fileManager = FileManager.default
+        let macOSDir = bundleURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let exeURL = macOSDir.appendingPathComponent(executableName)
+        let origURL = macOSDir.appendingPathComponent(executableName + "_orig")
+
+        progress("Installing launcher and network shim...")
+
+        // SAFETY GUARD: NEVER overwrite `<exe>_orig` with our own launcher binary.
+        if !SigningManager.isDroverLauncherBinary(exeURL) {
+            if fileManager.fileExists(atPath: origURL.path) {
+                try fileManager.removeItem(at: origURL)
+            }
+            try fileManager.moveItem(at: exeURL, to: origURL)
+        } else {
+            guard fileManager.isExecutableFile(atPath: origURL.path),
+                  !SigningManager.isDroverLauncherBinary(origURL) else {
+                throw DroverError.message(
+                    "\(bundleURL.lastPathComponent) appears to have a damaged prior Drover install (missing original binary). " +
+                    "Use Uninstall or reinstall Discord from discord.com/download."
+                )
+            }
+            try fileManager.removeItem(at: exeURL)
+        }
+
+        try fileManager.copyItem(at: bundledLauncher, to: exeURL)
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exeURL.path)
+
+        let frameworksDir = bundleURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        try fileManager.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
+        let destShim = frameworksDir.appendingPathComponent("libdrover.dylib")
+        if fileManager.fileExists(atPath: destShim.path) {
+            try fileManager.removeItem(at: destShim)
+        }
+        try fileManager.copyItem(at: bundledShim, to: destShim)
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destShim.path)
+
+        // Write drover-install.conf BEFORE code-signing so _CodeSignature/CodeResources seals it cleanly.
+        let resourcesDir = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try fileManager.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+        let installConfURL = SigningManager.installConfigURL(in: bundleURL)
+        let installConf = """
+        profile_key=\(profileKey)
+        signing_identity=\(identity.hash)
+        config_dir=\(supportDirectory.path)
+        shim_sha256=\(shimHash)
+        launcher_sha256=\(launcherHash)
+        """
+        try (installConf + "\n").write(to: installConfURL, atomically: true, encoding: .utf8)
+
+        SigningManager.clearQuarantine(from: bundleURL)
+
+        // Inside-out sign entire bundle: libdrover.dylib, `<exe>_orig` + helpers, frameworks, nested apps, and main bundle.
+        try SigningManager.resignApplicationInsideOut(
+            bundleURL,
+            identity: identity,
+            entitlementsDirectory: entitlementsDirectoryURL,
+            progress: progress
+        )
+
+        SigningManager.clearQuarantine(from: bundleURL)
+
+        progress("Verifying code signature...")
+        try SigningManager.assertDeepStrictSignature(of: bundleURL)
+    }
+
+    // MARK: - Clean Atomic Uninstall
+
+    static func uninstall(
+        application: DiscordApplication,
+        progress: @escaping @Sendable (String) -> Void
+    ) throws -> String {
+        let fileManager = FileManager.default
+        let backupURL = backupApplicationURL(for: application)
+
+        guard let executableName = SigningManager.readInfoPlist(of: application.url)?["CFBundleExecutable"] as? String,
+              !executableName.isEmpty else {
+            throw DroverError.message("The selected \(application.name) bundle does not declare CFBundleExecutable.")
+        }
+
+        // Preferred path: atomically restore unmodified stock Discord backup
+        if fileManager.fileExists(atPath: backupURL.path) {
+            let backupExe = backupURL
+                .appendingPathComponent("Contents/MacOS", isDirectory: true)
+                .appendingPathComponent(executableName)
+            if fileManager.isExecutableFile(atPath: backupExe.path),
+               !SigningManager.isDroverLauncherBinary(backupExe) {
+                progress("Restoring original \(application.name) from backup...")
+
+                let parentDir = application.url.deletingLastPathComponent()
+                let canSwapDirectly =
+                    fileManager.isWritableFile(atPath: parentDir.path) &&
+                    fileManager.isWritableFile(atPath: application.url.path)
+
+                if canSwapDirectly {
+                    let staged = parentDir.appendingPathComponent(
+                        ".\(application.url.lastPathComponent).drover-restore-\(UUID().uuidString)",
+                        isDirectory: true
+                    )
+                    let old = parentDir.appendingPathComponent(
+                        ".\(application.url.lastPathComponent).drover-old-\(UUID().uuidString)",
+                        isDirectory: true
+                    )
+                    defer {
+                        if fileManager.fileExists(atPath: staged.path) {
+                            try? fileManager.removeItem(at: staged)
+                        }
+                    }
+
+                    try SigningManager.cloneBundle(from: backupURL, to: staged)
+                    try fileManager.moveItem(at: application.url, to: old)
+                    do {
+                        try fileManager.moveItem(at: staged, to: application.url)
+                    } catch {
+                        // Roll back so Discord is never left missing.
+                        try? fileManager.moveItem(at: old, to: application.url)
+                        throw DroverError.message("Could not restore \(application.name): \(error.localizedDescription)")
+                    }
+                    try? fileManager.removeItem(at: old)
+                } else {
+                    try fileManager.createDirectory(at: stagingRootURL, withIntermediateDirectories: true)
+                    let stagingDir = stagingRootURL.appendingPathComponent("restore-\(UUID().uuidString)", isDirectory: true)
+                    try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    defer {
+                        try? fileManager.removeItem(at: stagingDir)
+                    }
+
+                    let staged = stagingDir.appendingPathComponent(application.url.lastPathComponent, isDirectory: true)
+                    try SigningManager.cloneBundle(from: backupURL, to: staged)
+                    progress("Requesting administrator permission to restore \(application.name)...")
+                    try swapBundleWithElevation(stagedBundle: staged, targetBundle: application.url)
+                }
+
+                // Remove backup only after original bundle is cleanly back in place.
+                try? fileManager.removeItem(at: backupURL)
+                return "Uninstalled Drover from \(application.name) and restored the original unmodified Discord app."
+            }
+        }
+
+        // Fallback path when no backup exists: restore `<exe>_orig` and remove injected files.
+        let macOSDir = application.url.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let exeURL = macOSDir.appendingPathComponent(executableName)
+        let origURL = macOSDir.appendingPathComponent(executableName + "_orig")
+        let shimURL = SigningManager.installedShimURL(in: application.url)
+        let installConfURL = SigningManager.installConfigURL(in: application.url)
+
+        guard fileManager.isExecutableFile(atPath: origURL.path),
+              !SigningManager.isDroverLauncherBinary(origURL) else {
+            throw DroverError.message(
+                "No backup or original executable (\(executableName)_orig) was found in \(application.name). " +
+                "If Drover is already removed, no further action is needed; otherwise redownload Discord from discord.com/download."
+            )
+        }
+
+        progress("Restoring original \(executableName) executable...")
+
+        if SigningManager.isBundleDirectlyWritable(application.url) {
+            if fileManager.fileExists(atPath: exeURL.path) {
+                try fileManager.removeItem(at: exeURL)
+            }
+            try fileManager.moveItem(at: origURL, to: exeURL)
+            try? fileManager.removeItem(at: shimURL)
+            try? fileManager.removeItem(at: installConfURL)
+        } else {
+            let cmd = [
+                "set -e",
+                "mv -f \(SigningManager.shellSingleQuote(origURL.path)) \(SigningManager.shellSingleQuote(exeURL.path))",
+                "rm -f \(SigningManager.shellSingleQuote(shimURL.path)) \(SigningManager.shellSingleQuote(installConfURL.path))"
+            ].joined(separator: "; ")
+            try SigningManager.runElevatedShellScript(cmd)
+        }
+
+        if SigningManager.verifyDeepStrictSignature(of: application.url) {
+            return "Uninstalled Drover from \(application.name)."
+        }
+        return "Removed Drover files from \(application.name) (no stock backup was present). If macOS asks to verify Discord, redownload it from discord.com/download."
+    }
+
+    private static func swapBundleWithElevation(stagedBundle: URL, targetBundle: URL) throws {
+        let parent = targetBundle.deletingLastPathComponent()
+        let oldBundle = parent.appendingPathComponent(
+            ".\(targetBundle.lastPathComponent).drover-old-\(UUID().uuidString)",
+            isDirectory: true
+        )
+
+        let qTarget = SigningManager.shellSingleQuote(targetBundle.path)
+        let qStaged = SigningManager.shellSingleQuote(stagedBundle.path)
+        let qOld = SigningManager.shellSingleQuote(oldBundle.path)
+
+        let shellCommand = """
+        set -e
+        mv \(qTarget) \(qOld)
+        if ! mv \(qStaged) \(qTarget); then
+            mv \(qOld) \(qTarget)
+            exit 1
+        fi
+        rm -rf \(qOld)
+        """
+        try SigningManager.runElevatedShellScript(shellCommand)
+    }
+
+    private static func cleanupLegacyManagedIfSafe(canRemove: Bool) {
+        guard canRemove else { return }
+        let legacy = legacyManagedRootURL
+        if FileManager.default.fileExists(atPath: legacy.path) {
+            try? FileManager.default.removeItem(at: legacy)
+        }
     }
 }

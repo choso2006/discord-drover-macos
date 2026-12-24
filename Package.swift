@@ -8,12 +8,20 @@ let package = Package(
     ],
     products: [
         .executable(name: "DiscordDrover", targets: ["DiscordDrover"]),
+        .executable(name: "DroverLauncher", targets: ["DroverLauncher"]),
         .library(name: "DroverShim", type: .dynamic, targets: ["DroverShim"])
     ],
     targets: [
         .executableTarget(
             name: "DiscordDrover",
             path: "Sources/DiscordDrover"
+        ),
+        .executableTarget(
+            name: "DroverLauncher",
+            path: "Sources/DroverLauncher",
+            cSettings: [
+                .unsafeFlags(["-Wall", "-Wextra", "-Werror"])
+            ]
         ),
         .target(
             name: "DroverShim",

@@ -932,6 +932,9 @@ static char g_http_proxy_env[2048];
 static char g_https_proxy_env[2048];
 static char g_HTTP_PROXY_env[2048];
 static char g_HTTPS_PROXY_env[2048];
+static char g_log_file_env[PATH_MAX];
+static _Atomic int g_log_fd = -1;
+static bool g_needs_tcp_proxy = false;
 static bool g_debug_enabled = false;
 static _Thread_local int in_drover_hook = 0;
 
@@ -989,6 +992,10 @@ static void drover_log(const char *fmt, ...) {
             len = sizeof(buf) - 1u;
         }
         (void)write(STDERR_FILENO, buf, len);
+        int lfd = atomic_load_explicit(&g_log_fd, memory_order_relaxed);
+        if (lfd >= 0) {
+            (void)write(lfd, buf, len);
+        }
     }
     errno = saved_errno;
 }
@@ -1564,9 +1571,7 @@ typedef enum {
 } drover_send_result_t;
 
 static bool needs_tcp_proxy_interception(void) {
-    return g_proxy.is_specified &&
-           (g_proxy.mode == DROVER_PROXY_SOCKS5 ||
-            (g_proxy.mode == DROVER_PROXY_HTTP && g_proxy.has_auth));
+    return g_needs_tcp_proxy;
 }
 
 static drover_send_result_t handle_socks5_connect(
@@ -2012,6 +2017,12 @@ static int drover_socket(int domain, int type, int protocol) {
 
 static int drover_close(int fd) {
     if (fd >= 0) {
+        int lfd = atomic_load_explicit(&g_log_fd, memory_order_relaxed);
+        if (lfd >= 0 && fd == lfd) {
+            (void)atomic_compare_exchange_strong_explicit(
+                &g_log_fd, &lfd, -1, memory_order_relaxed, memory_order_relaxed
+            );
+        }
         fd_state_clear(fd);
     }
     return close(fd);
@@ -2019,6 +2030,12 @@ static int drover_close(int fd) {
 
 static int drover_close_nocancel(int fd) {
     if (fd >= 0) {
+        int lfd = atomic_load_explicit(&g_log_fd, memory_order_relaxed);
+        if (lfd >= 0 && fd == lfd) {
+            (void)atomic_compare_exchange_strong_explicit(
+                &g_log_fd, &lfd, -1, memory_order_relaxed, memory_order_relaxed
+            );
+        }
         fd_state_clear(fd);
     }
     return drover_sys_close_nocancel(fd);
@@ -2031,12 +2048,27 @@ static ssize_t handle_send_impl(
     size_t length,
     int flags
 ) {
-    if (in_drover_hook > 0 || buffer == NULL || length == 0) {
+    if (in_drover_hook > 0 || buffer == NULL || length == 0 ||
+        (length != 74u && !g_needs_tcp_proxy)) {
+        return real_fn(fd, buffer, length, flags);
+    }
+
+    uint32_t state = fd_state_load(fd);
+    uint32_t kind = fd_unpack_kind(state);
+    if (kind == FD_KIND_IGNORED) {
+        return real_fn(fd, buffer, length, flags);
+    }
+    if (kind == FD_KIND_TCP && (!g_needs_tcp_proxy || (state & FD_TCP_FIRST_SENT) != 0u)) {
+        return real_fn(fd, buffer, length, flags);
+    }
+    if (kind == FD_KIND_UDP && (length != 74u || (state & FD_UDP_DISC_DONE) != 0u)) {
         return real_fn(fd, buffer, length, flags);
     }
 
     in_drover_hook++;
-    uint32_t kind = classify_or_probe_fd(fd, NULL, 0);
+    if (kind == FD_KIND_UNKNOWN) {
+        kind = classify_or_probe_fd(fd, NULL, 0);
+    }
     if (kind == FD_KIND_TCP) {
         if (needs_tcp_proxy_interception() && fd_state_try_claim_tcp_first_send(fd)) {
             drover_send_result_t res = handle_first_tcp_send(
@@ -2071,12 +2103,27 @@ static ssize_t handle_sendto_impl(
     const struct sockaddr *destination,
     socklen_t destination_length
 ) {
-    if (in_drover_hook > 0 || buffer == NULL || length == 0) {
+    if (in_drover_hook > 0 || buffer == NULL || length == 0 ||
+        (length != 74u && !g_needs_tcp_proxy)) {
+        return real_fn(fd, buffer, length, flags, destination, destination_length);
+    }
+
+    uint32_t state = fd_state_load(fd);
+    uint32_t kind = fd_unpack_kind(state);
+    if (kind == FD_KIND_IGNORED) {
+        return real_fn(fd, buffer, length, flags, destination, destination_length);
+    }
+    if (kind == FD_KIND_TCP && (!g_needs_tcp_proxy || (state & FD_TCP_FIRST_SENT) != 0u)) {
+        return real_fn(fd, buffer, length, flags, destination, destination_length);
+    }
+    if (kind == FD_KIND_UDP && (length != 74u || (state & FD_UDP_DISC_DONE) != 0u)) {
         return real_fn(fd, buffer, length, flags, destination, destination_length);
     }
 
     in_drover_hook++;
-    uint32_t kind = classify_or_probe_fd(fd, destination, destination_length);
+    if (kind == FD_KIND_UNKNOWN) {
+        kind = classify_or_probe_fd(fd, destination, destination_length);
+    }
     if (kind == FD_KIND_TCP) {
         if (needs_tcp_proxy_interception() && fd_state_try_claim_tcp_first_send(fd)) {
             drover_send_result_t res = handle_first_tcp_send(
@@ -2113,6 +2160,22 @@ static ssize_t handle_sendmsg_impl(
         return real_fn(fd, message, flags);
     }
 
+    uint32_t state = fd_state_load(fd);
+    uint32_t kind = fd_unpack_kind(state);
+    if (kind == FD_KIND_IGNORED) {
+        return real_fn(fd, message, flags);
+    }
+    if (kind == FD_KIND_TCP && (!g_needs_tcp_proxy || (state & FD_TCP_FIRST_SENT) != 0u)) {
+        return real_fn(fd, message, flags);
+    }
+    if (kind == FD_KIND_UDP && (state & FD_UDP_DISC_DONE) != 0u) {
+        return real_fn(fd, message, flags);
+    }
+    if (!g_needs_tcp_proxy && message->msg_iovlen == 1 &&
+        message->msg_iov[0].iov_len != 74u) {
+        return real_fn(fd, message, flags);
+    }
+
     const struct sockaddr *destination = NULL;
     socklen_t destination_length = 0;
     if (message->msg_name != NULL && message->msg_namelen > 0) {
@@ -2121,7 +2184,9 @@ static ssize_t handle_sendmsg_impl(
     }
 
     in_drover_hook++;
-    uint32_t kind = classify_or_probe_fd(fd, destination, destination_length);
+    if (kind == FD_KIND_UNKNOWN) {
+        kind = classify_or_probe_fd(fd, destination, destination_length);
+    }
     if (kind == FD_KIND_TCP) {
         if (needs_tcp_proxy_interception() && message->msg_controllen == 0) {
             uint8_t prefix[8];
@@ -2181,7 +2246,8 @@ static ssize_t handle_write_impl(
     const void *buffer,
     size_t length
 ) {
-    if (in_drover_hook > 0 || fd <= 2 || buffer == NULL || length == 0) {
+    if (in_drover_hook > 0 || fd <= 2 || buffer == NULL || length == 0 ||
+        (length != 74u && !g_needs_tcp_proxy)) {
         return real_fn(fd, buffer, length);
     }
 
@@ -2269,7 +2335,8 @@ static ssize_t handle_writev_impl(
     const struct iovec *iov,
     int iovlen
 ) {
-    if (in_drover_hook > 0 || fd <= 2 || iov == NULL || iovlen <= 0) {
+    if (in_drover_hook > 0 || fd <= 2 || iov == NULL || iovlen <= 0 ||
+        (!g_needs_tcp_proxy && iovlen == 1 && iov[0].iov_len != 74u)) {
         return real_fn(fd, iov, iovlen);
     }
 
@@ -3293,7 +3360,8 @@ static char **build_merged_child_envp(char *const envp[]) {
                 (g_user_data_dir_env[0] != '\0' && env_entry_has_key(entry, "DISCORD_USER_DATA_DIR")) ||
                 (g_managed_root_env[0] != '\0' && env_entry_has_key(entry, "DROVER_MANAGED_ROOT")) ||
                 (g_signing_identity[0] != '\0' && env_entry_has_key(entry, "DROVER_SIGNING_IDENTITY")) ||
-                (g_entitlements_path[0] != '\0' && env_entry_has_key(entry, "DROVER_ENTITLEMENTS_PATH"))) {
+                (g_entitlements_path[0] != '\0' && env_entry_has_key(entry, "DROVER_ENTITLEMENTS_PATH")) ||
+                (g_log_file_env[0] != '\0' && env_entry_has_key(entry, "DROVER_LOG_FILE"))) {
                 continue;
             }
             if (proxy_active &&
@@ -3358,7 +3426,8 @@ static char **build_merged_child_envp(char *const envp[]) {
         (g_user_data_dir_env[0] != '\0' && !env_vec_push_kv(&vec, "DISCORD_USER_DATA_DIR", g_user_data_dir_env)) ||
         (g_managed_root_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_MANAGED_ROOT", g_managed_root_env)) ||
         (g_signing_identity[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_SIGNING_IDENTITY", g_signing_identity)) ||
-        (g_entitlements_path[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_ENTITLEMENTS_PATH", g_entitlements_path))) {
+        (g_entitlements_path[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_ENTITLEMENTS_PATH", g_entitlements_path)) ||
+        (g_log_file_env[0] != '\0' && !env_vec_push_kv(&vec, "DROVER_LOG_FILE", g_log_file_env))) {
         free_envp_array(vec.items);
         return NULL;
     }
@@ -3630,10 +3699,20 @@ static void drover_init(void) {
 
     copy_env_if_present("DROVER_SIGNING_IDENTITY", g_signing_identity, sizeof(g_signing_identity));
     copy_env_if_present("DROVER_ENTITLEMENTS_PATH", g_entitlements_path, sizeof(g_entitlements_path));
+    copy_env_if_present("DROVER_LOG_FILE", g_log_file_env, sizeof(g_log_file_env));
     copy_env_if_present("http_proxy", g_http_proxy_env, sizeof(g_http_proxy_env));
     copy_env_if_present("https_proxy", g_https_proxy_env, sizeof(g_https_proxy_env));
     copy_env_if_present("HTTP_PROXY", g_HTTP_PROXY_env, sizeof(g_HTTP_PROXY_env));
     copy_env_if_present("HTTPS_PROXY", g_HTTPS_PROXY_env, sizeof(g_HTTPS_PROXY_env));
+
+    /* Only open optional DROVER_LOG_FILE when debug logging is explicitly enabled. */
+    if (g_debug_enabled && g_log_file_env[0] != '\0') {
+        int lfd = open(g_log_file_env, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (lfd >= 0) {
+            fd_state_set_new(lfd, FD_KIND_IGNORED);
+            atomic_store_explicit(&g_log_fd, lfd, memory_order_relaxed);
+        }
+    }
 
     if (g_config_dir[0] != '\0') {
         char ini_path[PATH_MAX];
@@ -3653,6 +3732,10 @@ static void drover_init(void) {
             }
         }
     }
+
+    g_needs_tcp_proxy = g_proxy.is_specified &&
+                        (g_proxy.mode == DROVER_PROXY_SOCKS5 ||
+                         (g_proxy.mode == DROVER_PROXY_HTTP && g_proxy.has_auth));
 
     drover_log(
         "[drover] loaded pid=%d mode=%s auth=%d config=%s\n",

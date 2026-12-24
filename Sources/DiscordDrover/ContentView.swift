@@ -16,8 +16,8 @@ struct ContentView: View {
                 headerSection
                 mainSettingsCard
 
-                if controller.showRunningDiscordPrompt {
-                    runningDiscordBanner
+                if let pendingAction = controller.pendingRunningAction {
+                    runningDiscordBanner(for: pendingAction)
                 }
 
                 if controller.needsSigningCertificate {
@@ -66,7 +66,7 @@ struct ContentView: View {
         } message: {
             Text(
                 "This clears Drover's separate login/cache folder for \(controller.selectedApplication?.name ?? "Discord"). " +
-                "You will need to sign in to Discord again on the next launch. Your original Discord installation is not affected."
+                "You will need to sign in to Discord again on next launch."
             )
         }
     }
@@ -93,7 +93,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Discord Drover")
                     .font(.title2.bold())
-                Text("Launch Discord with voice handling or through a proxy — without modifying your original Discord app.")
+                Text("Install once into Discord, then open Discord normally from your Dock or Applications.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -111,8 +111,12 @@ struct ContentView: View {
             badgeView(text: "No Discord", color: .orange)
         } else if controller.needsSigningCertificate {
             badgeView(text: "Cert Needed", color: .orange)
+        } else if controller.installState.needsReinstall {
+            badgeView(text: "Reinstall Needed", color: .orange)
+        } else if controller.installState.isInstalled {
+            badgeView(text: "Installed", color: .green)
         } else {
-            badgeView(text: "Ready", color: .green)
+            badgeView(text: "Not Installed", color: .secondary)
         }
     }
 
@@ -182,6 +186,8 @@ struct ContentView: View {
                         Spacer()
                             .frame(width: 110)
 
+                        installStatusPill
+
                         Text(selectedApp.engine.displayName)
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 8)
@@ -233,8 +239,8 @@ struct ContentView: View {
                         .padding(.top, 1)
                     Text(
                         controller.packetEnabled
-                            ? "Direct mode is ready out of the box with built-in UDP voice handling. Just click Launch Discord."
-                            : "Direct mode will run with minimal UDP prelude (built-in packet is currently disabled in Advanced)."
+                            ? "Direct mode handles Discord voice traffic with the built-in UDP prelude. No proxy needed."
+                            : "Direct mode will run with minimal UDP prelude (optional packet is currently disabled in Advanced)."
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -287,8 +293,8 @@ struct ContentView: View {
 
                     Text(
                         controller.mode == .socks5
-                            ? "SOCKS5 mode translates Discord's proxy requests automatically (supports optional RFC 1929 authentication) and keeps UDP voice handling active."
-                            : "HTTP mode routes Discord through your HTTP proxy (with optional Basic Auth) and keeps UDP voice handling active."
+                            ? "SOCKS5 mode translates Discord's proxy requests automatically (supports optional RFC 1929 authentication) with UDP voice handling active."
+                            : "HTTP mode routes Discord through your HTTP proxy (with optional Basic Auth) with UDP voice handling active."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -304,9 +310,27 @@ struct ContentView: View {
         )
     }
 
+    private var installStatusPill: some View {
+        let color: Color = {
+            switch controller.installState {
+            case .notInstalled:
+                return .secondary
+            case .installed(_, let needsReinstall):
+                return needsReinstall ? .orange : .green
+            }
+        }()
+
+        return Text(controller.installState.badgeText)
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+
     // MARK: - Contextual Banners
 
-    private var runningDiscordBanner: some View {
+    private func runningDiscordBanner(for action: PendingDiscordAction) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -314,7 +338,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(controller.runningDiscordName) is currently running")
                         .font(.headline)
-                    Text("Drover needs to close the existing Discord window first so it can relaunch with voice handling active.")
+                    Text("Close \(controller.runningDiscordName) first so Drover can safely update the application bundle.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -322,8 +346,8 @@ struct ContentView: View {
             }
 
             HStack {
-                Button("Quit \(controller.runningDiscordName) & Launch") {
-                    controller.prepareAndLaunch(quitRunningIfNeeded: true)
+                Button("Quit \(controller.runningDiscordName) & \(action.buttonLabel)") {
+                    controller.proceedWithPendingRunningAction()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(controller.busy)
@@ -352,7 +376,7 @@ struct ContentView: View {
                     Text("One-Time Signing Certificate Needed")
                         .font(.headline)
                     Text(
-                        "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate for the managed Discord copy. " +
+                        "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate for patched Discord apps. " +
                         "Create a local certificate in one click (no Xcode needed), or use a free Apple Development certificate."
                     )
                     .font(.callout)
@@ -431,18 +455,11 @@ struct ContentView: View {
 
             if controller.statusKind == .error {
                 HStack(spacing: 10) {
-                    if controller.canRevealManagedCopy {
-                        Button("Show Prepared Discord in Finder") {
-                            controller.showManagedCopyInFinder()
-                        }
-                        .controlSize(.small)
+                    Button("Open Support Folder") {
+                        controller.openSupportFolder()
                     }
-                    if controller.hasLaunchLog {
-                        Button("Open Launch Log") {
-                            controller.openLaunchLog()
-                        }
-                        .controlSize(.small)
-                    }
+                    .controlSize(.small)
+
                     Button("Copy Diagnostics") {
                         controller.copyDiagnostics()
                     }
@@ -459,26 +476,37 @@ struct ContentView: View {
         )
     }
 
-    // MARK: - Primary Launch Row
+    // MARK: - Primary Action Row
 
     private var primaryActionRow: some View {
-        HStack {
-            Text("First launch asks for microphone permission for Discord Drover — click Allow for voice chat.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 10) {
+            Button("Uninstall") {
+                controller.uninstall()
+            }
+            .controlSize(.large)
+            .disabled(controller.busy || !controller.installState.isInstalled)
 
-            Spacer(minLength: 12)
+            if controller.installState.isInstalled {
+                Button {
+                    controller.openDiscord()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.fill")
+                        Text("Open Discord")
+                    }
+                }
+                .controlSize(.large)
+                .disabled(controller.busy || controller.selectedApplicationPath.isEmpty)
+            }
+
+            Spacer(minLength: 10)
 
             Button {
-                controller.prepareAndLaunch()
+                controller.installOrUpdate()
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "play.fill")
-                    Text("Launch Discord")
-                        .fontWeight(.semibold)
-                }
-                .padding(.horizontal, 8)
+                Text(controller.primaryActionTitle)
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 10)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -587,50 +615,34 @@ struct ContentView: View {
 
                 Divider()
 
-                // Graphics & Logging
+                // Diagnostics
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Compatibility & Logging")
+                    Text("Diagnostics")
                         .font(.subheadline.weight(.semibold))
 
                     Toggle(
-                        "Disable GPU acceleration (only if Discord shows a blank window)",
-                        isOn: $controller.disableGPU
-                    )
-                    .disabled(controller.busy || controller.selectedApplication?.engine == .phoenixOrNative)
-
-                    if controller.selectedApplication?.engine == .phoenixOrNative {
-                        Text("Applies to Electron Discord apps only (not passed to Phoenix / Native builds).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Toggle(
-                        "Enable diagnostic lifecycle logging (DROVER_DEBUG=1)",
+                        "Enable diagnostic logging (debug=1 in drover-prefs.conf)",
                         isOn: $controller.debugLogging
                     )
                     .disabled(controller.busy)
+
+                    Text("Leave off during normal use for zero logging overhead.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Divider()
 
                 // Tools & Maintenance
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Troubleshooting & Maintenance")
+                    Text("Maintenance")
                         .font(.subheadline.weight(.semibold))
 
                     HStack(spacing: 8) {
                         Button {
-                            controller.showManagedCopyInFinder()
+                            controller.openSupportFolder()
                         } label: {
-                            Label("Show Prepared Discord", systemImage: "folder")
-                        }
-                        .controlSize(.small)
-                        .disabled(controller.busy || !controller.canRevealManagedCopy)
-
-                        Button {
-                            controller.openLaunchLog()
-                        } label: {
-                            Label("Open Launch Log", systemImage: "doc.text")
+                            Label("Open Support Folder", systemImage: "folder")
                         }
                         .controlSize(.small)
                         .disabled(controller.busy)
@@ -642,17 +654,19 @@ struct ContentView: View {
                         }
                         .controlSize(.small)
                         .disabled(controller.busy)
+
+                        if controller.installState.isInstalled {
+                            Button {
+                                controller.installOrUpdate(forceReinstall: true)
+                            } label: {
+                                Label("Force Reinstall", systemImage: "arrow.clockwise")
+                            }
+                            .controlSize(.small)
+                            .disabled(controller.busy)
+                        }
                     }
 
                     HStack(spacing: 8) {
-                        Button {
-                            controller.removeManagedCopy()
-                        } label: {
-                            Label("Remove Managed Copy", systemImage: "trash")
-                        }
-                        .controlSize(.small)
-                        .disabled(controller.busy || !controller.canRevealManagedCopy)
-
                         Button(role: .destructive) {
                             confirmResetProfile = true
                         } label: {
@@ -695,7 +709,7 @@ private struct CertificateGuideSheet: View {
             }
 
             Text(
-                "To keep your original Discord untouched while allowing Drover's network shim, Discord Drover signs a private copy in ~/Library/Application Support/Discord Drover/Managed/. " +
+                "When Discord Drover installs into your Discord app, it saves an instant APFS backup of the unmodified app and re-signs the patched bundle. " +
                 "macOS 26+ requires a trusted certificate instead of ad-hoc signing."
             )
             .font(.callout)
@@ -727,7 +741,7 @@ private struct CertificateGuideSheet: View {
                         .font(.callout)
                     Text("2. Select your account -> click Manage Certificates -> click + -> Apple Development.")
                         .font(.callout)
-                    Text("3. Return to Discord Drover and click Launch Discord. When macOS asks if codesign may use the key, choose Always Allow.")
+                    Text("3. Return to Discord Drover and click Install. When macOS asks if codesign may use the key, choose Always Allow.")
                         .font(.callout)
                 }
                 .padding(6)

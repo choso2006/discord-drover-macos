@@ -45,6 +45,49 @@ enum DiscordClientEngine: String, Sendable {
     }
 }
 
+enum DroverInstallState: Equatable, Sendable {
+    case notInstalled
+    case installed(identity: String, needsReinstall: Bool)
+
+    var isInstalled: Bool {
+        if case .installed = self { return true }
+        return false
+    }
+
+    var needsReinstall: Bool {
+        if case .installed(_, let needs) = self { return needs }
+        return false
+    }
+
+    var installedIdentity: String? {
+        if case .installed(let identity, _) = self { return identity }
+        return nil
+    }
+
+    var badgeText: String {
+        switch self {
+        case .notInstalled:
+            return "Not Installed"
+        case .installed(_, let needsReinstall):
+            return needsReinstall ? "Reinstall Needed" : "Installed"
+        }
+    }
+}
+
+enum PendingDiscordAction: Equatable, Sendable {
+    case install(forceReinstall: Bool)
+    case uninstall
+
+    var buttonLabel: String {
+        switch self {
+        case .install(let force):
+            return force ? "Reinstall" : "Install"
+        case .uninstall:
+            return "Uninstall"
+        }
+    }
+}
+
 struct DiscordApplication: Identifiable, Hashable, Sendable {
     let name: String
     let path: String
@@ -57,22 +100,13 @@ struct DiscordApplication: Identifiable, Hashable, Sendable {
     var id: String { path }
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
-    /// Stable, space-free profile folder name under `UserData/<profileKey>/`.
+    /// Stable, space-free profile folder name under `UserData/<profileKey>/` and `Backups/<profileKey>.app`.
     var profileKey: String {
         let stripped = name.replacingOccurrences(of: " ", with: "")
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         let mapped = stripped.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
         let trimmed = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "-._"))
         return trimmed.isEmpty ? "Discord" : trimmed
-    }
-
-    /// Bundle filename used under `Managed/<managedBundleName>`.
-    var managedBundleName: String {
-        let last = url.lastPathComponent
-        if last.lowercased().hasSuffix(".app"), !last.isEmpty {
-            return last
-        }
-        return "\(profileKey).app"
     }
 
     func displayLabel(disambiguateLocation: Bool) -> String {
@@ -320,7 +354,6 @@ struct LaunchSettings: Sendable {
     let password: String
     let packetEnabled: Bool
     let debugLogging: Bool
-    let disableGPU: Bool
     let signingPreference: SigningPreference
 
     /// Value written to `drover.ini` (`proxy = ...`). Uses raw credentials matching hdrover v0.10 & `DroverShim.c`.
@@ -329,27 +362,6 @@ struct LaunchSettings: Sendable {
         var value = "\(mode.rawValue)://"
         if authentication && !login.isEmpty && !password.isEmpty {
             value += "\(login):\(password)@"
-        }
-        return value + "\(host):\(port)"
-    }
-
-    /// Value passed to `--proxy-server=...` (credentials omitted from argv so they do not appear in process lists).
-    var chromeProxyArgument: String? {
-        guard mode != .direct, let port else { return nil }
-        return "\(mode.rawValue)://\(host):\(port)"
-    }
-
-    /// Value passed to `http_proxy` / `https_proxy` (percent-encoded credentials for HTTP; `http://host:port` for SOCKS5).
-    var environmentProxy: String? {
-        guard mode != .direct, let port else { return nil }
-        if mode == .socks5 {
-            return "http://\(host):\(port)"
-        }
-        var value = "http://"
-        if authentication && !login.isEmpty && !password.isEmpty {
-            let encodedLogin = ProxyFormatting.percentEncodeUserInfo(login)
-            let encodedPassword = ProxyFormatting.percentEncodeUserInfo(password)
-            value += "\(encodedLogin):\(encodedPassword)@"
         }
         return value + "\(host):\(port)"
     }

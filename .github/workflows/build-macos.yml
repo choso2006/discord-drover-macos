@@ -58,7 +58,7 @@ jobs:
           print("Preflight passed: Unix LF line endings and valid App/Info.plist.")
           PY
 
-      - name: Build universal app and run shim integration tests
+      - name: Build universal app and run shim + launcher tests
         env:
           UNIVERSAL: "1"
           CONFIGURATION: release
@@ -68,13 +68,19 @@ jobs:
         run: |
           APP_ARCHS="$(lipo -archs "build/Discord Drover.app/Contents/MacOS/DiscordDrover")"
           SHIM_ARCHS="$(lipo -archs "build/Discord Drover.app/Contents/Resources/libdrover.dylib")"
-          echo "DiscordDrover archs: $APP_ARCHS"
+          LAUNCHER_ARCHS="$(lipo -archs "build/Discord Drover.app/Contents/Resources/drover-launcher")"
+          echo "DiscordDrover archs:   $APP_ARCHS"
           echo "libdrover.dylib archs: $SHIM_ARCHS"
+          echo "drover-launcher archs: $LAUNCHER_ARCHS"
           [[ "$APP_ARCHS" == *"arm64"* && "$APP_ARCHS" == *"x86_64"* ]]
           [[ "$SHIM_ARCHS" == *"arm64"* && "$SHIM_ARCHS" == *"x86_64"* ]]
+          [[ "$LAUNCHER_ARCHS" == *"arm64"* && "$LAUNCHER_ARCHS" == *"x86_64"* ]]
 
-      - name: Run official Discord launch smoke test
-        run: bash Scripts/test-discord-launch.sh "build/Discord Drover.app/Contents/Resources/libdrover.dylib"
+      - name: Run official Discord in-place install, launch, and uninstall test
+        run: |
+          bash Scripts/test-discord-launch.sh \
+            "build/Discord Drover.app/Contents/Resources/libdrover.dylib" \
+            "build/Discord Drover.app/Contents/Resources/drover-launcher"
 
       - name: Package ZIP and DMG
         run: |

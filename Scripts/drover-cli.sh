@@ -3,27 +3,37 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SUPPORT_DIR="${DROVER_CONFIG_DIR:-$HOME/Library/Application Support/Discord Drover}"
+ACTION="install"
 CHANNEL="stable"
 CUSTOM_APP=""
 RAW_PROXY=""
 PACKET_ARG=""
 SHIM_PATH=""
+LAUNCHER_PATH=""
 SIGNING_IDENTITY="${SIGNING_IDENTITY:-}"
 DEBUG_MODE=0
-DISABLE_GPU=0
-FORCE_REBUILD=0
-FOREGROUND=0
+FORCE_REINSTALL=0
+OPEN_AFTER=0
+
+LAUNCHER_MARKER="discord-drover-macos-launcher-v1"
 
 usage() {
     cat <<'EOF'
-Usage: Scripts/drover-cli.sh [options]
+Usage: Scripts/drover-cli.sh [install|uninstall|status] [options]
 
-CLI launcher for Discord Drover on macOS (Direct, HTTP, or SOCKS5 mode).
-Supports Discord Stable, Canary, PTB, Development, Phoenix (native Rust/GPUI),
-and any custom Discord .app bundle via --app. Leaves stock apps untouched and
-runs a managed signed copy under ~/Library/Application Support/Discord Drover/Managed/.
+In-place CLI installer and configurator for Discord Drover on macOS.
+Patches Discord once so you can open Discord normally from your Dock or
+Applications with full GPU acceleration and no extra launcher app running.
+Saves an instant APFS backup before patching so uninstall restores stock Discord.
+
+Actions:
+  install              Install Drover into Discord or update settings (default)
+  uninstall            Restore stock Discord from backup (or _orig fallback)
+  status               Show current install state, engine, and saved settings
 
 Options:
+  --channel <name>     Discord channel: stable (default), canary, ptb, development, or phoenix
+  --app <path>         Path to any Discord .app bundle (overrides --channel)
   --proxy <url>        Proxy URL or "direct" (default: direct)
                        Examples:
                          --proxy direct
@@ -31,18 +41,25 @@ Options:
                          --proxy http://user:pass@127.0.0.1:8080
                          --proxy socks5://127.0.0.1:1080
                          --proxy socks5://user:pass@127.0.0.1:1080
-  --channel <name>     Discord channel: stable (default), canary, ptb, development, or phoenix
-  --app <path>         Path to any Discord .app bundle (overrides --channel)
   --packet <path|none> Path to custom drover-packet.bin, or "none" to disable
+  --debug              Enable DROVER_DEBUG=1 lifecycle logging in drover-prefs.conf
   --shim <path>        Explicit path to libdrover.dylib
+  --launcher <path>    Explicit path to drover-launcher
   --identity <id>      Codesign identity hash/name, or "-" for ad-hoc
-  --debug              Enable DROVER_DEBUG=1 lifecycle logging
-  --disable-gpu        Launch Electron Discord with --disable-gpu (blank window workaround)
-  --rebuild            Force rebuilding the managed Discord copy
-  --foreground         Stay attached to Discord instead of launching in background
+  --reinstall          Force full re-patch and inside-out re-signing
+  --open               Open Discord immediately after install
   -h, --help           Show this help message
 EOF
 }
+
+if [[ $# -gt 0 ]]; then
+    case "$1" in
+        install|uninstall|status)
+            ACTION="$1"
+            shift
+            ;;
+    esac
+fi
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -66,6 +83,10 @@ while [[ $# -gt 0 ]]; do
             SHIM_PATH="${2:?Missing value for --shim}"
             shift 2
             ;;
+        --launcher)
+            LAUNCHER_PATH="${2:?Missing value for --launcher}"
+            shift 2
+            ;;
         --identity)
             SIGNING_IDENTITY="${2:?Missing value for --identity}"
             shift 2
@@ -74,16 +95,12 @@ while [[ $# -gt 0 ]]; do
             DEBUG_MODE=1
             shift
             ;;
-        --disable-gpu)
-            DISABLE_GPU=1
+        --reinstall)
+            FORCE_REINSTALL=1
             shift
             ;;
-        --rebuild)
-            FORCE_REBUILD=1
-            shift
-            ;;
-        --foreground)
-            FOREGROUND=1
+        --open)
+            OPEN_AFTER=1
             shift
             ;;
         -h|--help)
@@ -111,7 +128,6 @@ sanitize_profile_key() {
 
 SOURCE_APP=""
 if [[ -n "$CUSTOM_APP" ]]; then
-    # Strip trailing slashes so /Applications/Discord.app/ works cleanly
     while [[ "$CUSTOM_APP" == */ && "$CUSTOM_APP" != "/" ]]; do
         CUSTOM_APP="${CUSTOM_APP%/}"
     done
@@ -170,13 +186,144 @@ else
     fi
 fi
 
-# Detect Electron vs Phoenix / Native client engine
+PLIST_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || true)"
+if [[ -n "$PLIST_EXEC" ]]; then
+    EXEC_NAME="$PLIST_EXEC"
+fi
+
 ENGINE="phoenix"
 if [[ -d "$SOURCE_APP/Contents/Frameworks/Electron Framework.framework" ]]; then
     ENGINE="electron"
 fi
 
-# Locate libdrover.dylib
+MAIN_EXEC="$SOURCE_APP/Contents/MacOS/$EXEC_NAME"
+ORIG_EXEC="$SOURCE_APP/Contents/MacOS/${EXEC_NAME}_orig"
+INSTALL_DYLIB="$SOURCE_APP/Contents/Frameworks/libdrover.dylib"
+INSTALL_CONF="$SOURCE_APP/Contents/Resources/drover-install.conf"
+BACKUP_DIR="$SUPPORT_DIR/Backups"
+BACKUP_APP="$BACKUP_DIR/$CHANNEL_KEY.app"
+USER_DATA_DIR="$SUPPORT_DIR/UserData/$CHANNEL_KEY"
+
+is_launcher_binary() {
+    local target="$1"
+    [[ -f "$target" ]] && LC_ALL=C grep -aFq "$LAUNCHER_MARKER" "$target"
+}
+
+read_conf_value() {
+    local file="$1"
+    local key="$2"
+    [[ -f "$file" ]] || return 0
+    awk -F= -v k="$key" '
+        $1 == k {
+            sub(/^[^=]*=/, "")
+            gsub(/^[ \t]+|[ \t]+$/, "")
+            print
+            exit
+        }
+    ' "$file"
+}
+
+check_target_not_running() {
+    if ps -eo args= | DROVER_MATCH_PREFIX="$SOURCE_APP/Contents/MacOS/" \
+        awk 'BEGIN { p = ENVIRON["DROVER_MATCH_PREFIX"] } { sub(/^[ \t]+/, ""); if (index($0, p) == 1) { found=1; exit } } END { exit !found }'; then
+        echo "$APP_NAME is currently running. Quit $APP_NAME first (Cmd+Q), then run this command again." >&2
+        exit 1
+    fi
+}
+
+# --------------------------------------------------------------------------
+# status subcommand
+# --------------------------------------------------------------------------
+if [[ "$ACTION" == "status" ]]; then
+    echo "App:          $SOURCE_APP"
+    echo "Engine:       $ENGINE"
+    echo "Profile key:  $CHANNEL_KEY"
+    if is_launcher_binary "$MAIN_EXEC" && [[ -x "$ORIG_EXEC" ]]; then
+        echo "State:        Installed (in-place)"
+        echo "Install conf: $INSTALL_CONF"
+        if [[ -f "$INSTALL_CONF" ]]; then
+            echo "  identity:   $(read_conf_value "$INSTALL_CONF" signing_identity)"
+            echo "  config_dir: $(read_conf_value "$INSTALL_CONF" config_dir)"
+        fi
+    else
+        echo "State:        Not installed (stock)"
+    fi
+    if [[ -d "$BACKUP_APP" ]]; then
+        echo "Backup:       Present ($BACKUP_APP)"
+    else
+        echo "Backup:       None"
+    fi
+    if [[ -f "$SUPPORT_DIR/drover.ini" ]]; then
+        ini_proxy="$(awk -F= 'tolower($1) ~ /^[ \t]*proxy[ \t]*$/ { sub(/^[^=]*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$SUPPORT_DIR/drover.ini")"
+        if [[ -n "$ini_proxy" ]]; then
+            echo "Saved proxy:  configured (see $SUPPORT_DIR/drover.ini)"
+        else
+            echo "Saved proxy:  direct"
+        fi
+    fi
+    if [[ -f "$SUPPORT_DIR/drover-prefs.conf" ]]; then
+        echo "Prefs:        packet_enabled=$(read_conf_value "$SUPPORT_DIR/drover-prefs.conf" packet_enabled), debug=$(read_conf_value "$SUPPORT_DIR/drover-prefs.conf" debug)"
+    fi
+    exit 0
+fi
+
+# --------------------------------------------------------------------------
+# uninstall subcommand
+# --------------------------------------------------------------------------
+if [[ "$ACTION" == "uninstall" ]]; then
+    check_target_not_running
+
+    if [[ -d "$BACKUP_APP" ]]; then
+        PARENT_DIR="$(dirname "$SOURCE_APP")"
+        if [[ ! -w "$PARENT_DIR" || ! -w "$SOURCE_APP" ]]; then
+            echo "Cannot restore $SOURCE_APP (bundle or parent directory $PARENT_DIR is not writable). Run with sudo if root-owned." >&2
+            exit 1
+        fi
+        echo "Restoring stock $APP_NAME from backup ($BACKUP_APP)..."
+        STAGE_APP="$PARENT_DIR/.${APP_NAME}.drover-restore.$$"
+        OLD_APP="$PARENT_DIR/.${APP_NAME}.drover-old.$$"
+        rm -rf "$STAGE_APP" "$OLD_APP"
+        cp -cRp "$BACKUP_APP" "$STAGE_APP" 2>/dev/null || ditto "$BACKUP_APP" "$STAGE_APP"
+        mv "$SOURCE_APP" "$OLD_APP"
+        if ! mv "$STAGE_APP" "$SOURCE_APP"; then
+            mv "$OLD_APP" "$SOURCE_APP" 2>/dev/null || true
+            rm -rf "$STAGE_APP"
+            echo "Failed to swap restored backup into $SOURCE_APP." >&2
+            exit 1
+        fi
+        rm -rf "$OLD_APP" "$BACKUP_APP"
+        xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
+        echo "Uninstalled Drover and restored stock $APP_NAME."
+        exit 0
+    fi
+
+    if [[ ! -w "$SOURCE_APP" || ! -w "$SOURCE_APP/Contents/MacOS" ]]; then
+        echo "Cannot modify $SOURCE_APP (not writable by current user). Run with sudo if it is root-owned." >&2
+        exit 1
+    fi
+
+    if ! is_launcher_binary "$MAIN_EXEC"; then
+        echo "Drover is not currently installed in $SOURCE_APP."
+        exit 0
+    fi
+    if [[ ! -x "$ORIG_EXEC" ]] || is_launcher_binary "$ORIG_EXEC"; then
+        echo "Cannot uninstall safely: $ORIG_EXEC is missing or invalid and no backup exists." >&2
+        echo "Reinstall Discord from https://discord.com/download to restore stock files." >&2
+        exit 1
+    fi
+
+    echo "Restoring original executable in $SOURCE_APP..."
+    mv -f "$ORIG_EXEC" "$MAIN_EXEC"
+    rm -f "$INSTALL_DYLIB" "$INSTALL_CONF"
+    echo "Uninstalled Drover from $SOURCE_APP."
+    exit 0
+fi
+
+# --------------------------------------------------------------------------
+# install subcommand
+# --------------------------------------------------------------------------
+
+# Locate libdrover.dylib and drover-launcher
 if [[ -z "$SHIM_PATH" ]]; then
     for candidate in \
         "$ROOT/build/Discord Drover.app/Contents/Resources/libdrover.dylib" \
@@ -188,28 +335,25 @@ if [[ -z "$SHIM_PATH" ]]; then
         fi
     done
 fi
-if [[ -z "$SHIM_PATH" || ! -f "$SHIM_PATH" ]]; then
-    echo "libdrover.dylib not found; building Discord Drover first..."
-    SKIP_TESTS=1 bash "$ROOT/Scripts/build-app.sh"
-    SHIM_PATH="$ROOT/build/Discord Drover.app/Contents/Resources/libdrover.dylib"
+
+if [[ -z "$LAUNCHER_PATH" ]]; then
+    for candidate in \
+        "$ROOT/build/Discord Drover.app/Contents/Resources/drover-launcher" \
+        "$HOME/Applications/Discord Drover.app/Contents/Resources/drover-launcher" \
+        "/Applications/Discord Drover.app/Contents/Resources/drover-launcher"; do
+        if [[ -f "$candidate" ]]; then
+            LAUNCHER_PATH="$candidate"
+            break
+        fi
+    done
 fi
 
-# Percent-encode a string for http_proxy / https_proxy credentials (RFC 3986 unreserved kept raw)
-url_encode() {
-    local LC_ALL=C
-    local input="$1"
-    local i ch hex
-    for (( i = 0; i < ${#input}; i++ )); do
-        ch="${input:i:1}"
-        case "$ch" in
-            [a-zA-Z0-9._~-]) printf '%s' "$ch" ;;
-            *)
-                printf -v hex '%%%02X' "'$ch"
-                printf '%s' "$hex"
-                ;;
-        esac
-    done
-}
+if [[ -z "$SHIM_PATH" || ! -f "$SHIM_PATH" || -z "$LAUNCHER_PATH" || ! -f "$LAUNCHER_PATH" ]]; then
+    echo "Bundled libdrover.dylib or drover-launcher not found; building Discord Drover first..."
+    SKIP_TESTS=1 bash "$ROOT/Scripts/build-app.sh"
+    SHIM_PATH="$ROOT/build/Discord Drover.app/Contents/Resources/libdrover.dylib"
+    LAUNCHER_PATH="$ROOT/build/Discord Drover.app/Contents/Resources/drover-launcher"
+fi
 
 # Parse proxy URL (Direct, HTTP, SOCKS5; handles IPv6 [::1]:port and passwords with :, /, or @)
 PROXY_MODE="direct"
@@ -219,8 +363,6 @@ PROXY_PORT=""
 PROXY_USER=""
 PROXY_PASS=""
 INI_PROXY_VALUE=""
-ENV_PROXY_URL=""
-CHROME_PROXY_ARG=""
 
 trim_ws() {
     local s="$1"
@@ -309,21 +451,6 @@ if [[ -n "$RAW_PROXY" && "$(printf '%s' "$RAW_PROXY" | tr '[:upper:]' '[:lower:]
     else
         INI_PROXY_VALUE="${PROXY_SCHEME}://${PROXY_HOST}:${PROXY_PORT}"
     fi
-
-    CHROME_PROXY_ARG="--proxy-server=${PROXY_SCHEME}://${PROXY_HOST}:${PROXY_PORT}"
-    if [[ "$PROXY_SCHEME" == "http" ]]; then
-        if [[ -n "$PROXY_USER" && -n "$PROXY_PASS" ]]; then
-            ENC_USER="$(url_encode "$PROXY_USER")"
-            ENC_PASS="$(url_encode "$PROXY_PASS")"
-            ENV_PROXY_URL="http://${ENC_USER}:${ENC_PASS}@${PROXY_HOST}:${PROXY_PORT}"
-        else
-            ENV_PROXY_URL="http://${PROXY_HOST}:${PROXY_PORT}"
-        fi
-    else
-        # SOCKS5: point child HTTP proxy-aware tools at the SOCKS5 endpoint via http:// so
-        # DroverShim intercepts CONNECT and translates it to SOCKS5 (with optional RFC 1929 auth).
-        ENV_PROXY_URL="http://${PROXY_HOST}:${PROXY_PORT}"
-    fi
 fi
 
 # Discover signing identity if not explicitly set
@@ -368,16 +495,15 @@ if [[ -z "$SIGNING_IDENTITY" ]]; then
     SIGNING_IDENTITY="$(pick_signing_identity)"
 fi
 
-mkdir -p "$SUPPORT_DIR/Managed" "$SUPPORT_DIR/UserData/$CHANNEL_KEY" "$SUPPORT_DIR/Entitlements"
+mkdir -p "$SUPPORT_DIR/Entitlements" "$BACKUP_DIR" "$USER_DATA_DIR"
 
-# Write drover.ini
+# Write mutable user config (drover.ini + drover-prefs.conf)
 printf '[drover]\nproxy = %s\n' "$INI_PROXY_VALUE" > "$SUPPORT_DIR/drover.ini"
 
-# Configure drover-packet.bin
-PACKET_ENV_VALUE=""
+PACKET_ENABLED=1
 PACKET_LOWER="$(printf '%s' "$PACKET_ARG" | tr '[:upper:]' '[:lower:]')"
 if [[ "$PACKET_LOWER" == "none" ]]; then
-    PACKET_ENV_VALUE="NONE"
+    PACKET_ENABLED=0
 elif [[ -n "$PACKET_ARG" ]]; then
     if [[ ! -f "$PACKET_ARG" ]]; then
         echo "Custom packet file not found: $PACKET_ARG" >&2
@@ -397,11 +523,7 @@ elif [[ ! -f "$SUPPORT_DIR/drover-packet.bin" ]]; then
     done
 fi
 
-# Install and sign libdrover.dylib with the exact same identity as managed Discord
-INSTALLED_SHIM="$SUPPORT_DIR/libdrover.dylib"
-SHIM_HASH="$(shasum -a 256 "$SHIM_PATH" | awk '{print $1}')"
-cp "$SHIM_PATH" "$INSTALLED_SHIM"
-xattr -cr "$INSTALLED_SHIM" 2>/dev/null || true
+printf 'packet_enabled=%d\ndebug=%d\n' "$PACKET_ENABLED" "$DEBUG_MODE" > "$SUPPORT_DIR/drover-prefs.conf"
 
 ENTITLEMENTS_FULL="$SUPPORT_DIR/Entitlements/drover-full.plist"
 ENTITLEMENTS_GPU="$SUPPORT_DIR/Entitlements/drover-gpu.plist"
@@ -485,7 +607,7 @@ resign_bundle_inside_out() {
 
     xattr -cr "$app_bundle" 2>/dev/null || true
 
-    # 1. All loose non-symlink native libraries across ALL of Contents/
+    # 1. All loose non-symlink native libraries across ALL of Contents/ (includes libdrover.dylib)
     while IFS= read -r lib; do
         [[ -n "$lib" ]] || continue
         sign_target "$lib" 0 ""
@@ -494,7 +616,7 @@ resign_bundle_inside_out() {
             | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
     )
 
-    # 2. All standalone Mach-O helper executables across ALL of Contents/
+    # 2. All standalone Mach-O executables across ALL of Contents/ (includes <exe>_orig, Phoenix helpers, crashpad, ShipIt)
     while IFS= read -r helper_bin; do
         [[ -n "$helper_bin" ]] || continue
         if [[ "$helper_bin" == "$main_exec_path" ]]; then
@@ -542,7 +664,7 @@ resign_bundle_inside_out() {
             | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-
     )
 
-    # 4. Main .app bundle last
+    # 4. Main .app bundle last (signs Contents/MacOS/$main_exec_name and seals CodeResources)
     sign_target "$app_bundle" 1 "$ENTITLEMENTS_FULL"
 }
 
@@ -571,7 +693,6 @@ resign_downloaded_binaries_in_userdata() {
         force_resign=1
     fi
 
-    # Prune large Chromium cache/storage dirs so real profiles with 10k+ files stay fast
     local prune_cache=(
         \(
         -name "Cache" -o -name "Code Cache" -o -name "GPUCache"
@@ -583,7 +704,6 @@ resign_downloaded_binaries_in_userdata() {
         \)
     )
 
-    # Re-sign any top-level downloaded .app bundles (pruning so nested helper .apps are not signed twice)
     while IFS= read -r dl_app; do
         [[ -n "$dl_app" ]] || continue
         if [[ "$force_resign" -eq 0 ]] && has_drover_entitlement "$dl_app"; then
@@ -599,7 +719,6 @@ resign_downloaded_binaries_in_userdata() {
             \( -type d -name "*.app" -prune -print \)
     )
 
-    # Re-sign any standalone downloaded Mach-O executables outside .app bundles (e.g. phoenix-*/Discord, discord_media, updater_bootstrap)
     while IFS= read -r dl_bin; do
         [[ -n "$dl_bin" ]] || continue
         if file -b "$dl_bin" | grep -q "Mach-O"; then
@@ -620,98 +739,109 @@ resign_downloaded_binaries_in_userdata() {
     printf '%s' "$SIGNING_IDENTITY" > "$stamp_file"
 }
 
-sign_target "$INSTALLED_SHIM" 0 ""
-
-# Read actual CFBundleExecutable from Info.plist (fallback to channel default)
-PLIST_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || true)"
-if [[ -n "$PLIST_EXEC" ]]; then
-    EXEC_NAME="$PLIST_EXEC"
+# Fast path: if already installed with identical bundled shim, bundled launcher, conf, and valid signature, skip re-signing!
+ALREADY_INSTALLED=0
+if is_launcher_binary "$MAIN_EXEC" && [[ -x "$ORIG_EXEC" && -f "$INSTALL_DYLIB" && -f "$INSTALL_CONF" ]]; then
+    ALREADY_INSTALLED=1
 fi
 
-# Compute rebuild marker (shared path with GUI so GUI and CLI stay in sync)
-MANAGED_APP="$SUPPORT_DIR/Managed/$APP_NAME"
-MARKER_FILE="$SUPPORT_DIR/Managed/$APP_NAME.drover-marker"
-SRC_SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
-SRC_BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || echo unknown)"
-SRC_MTIME="$(stat -f '%m' "$SOURCE_APP/Contents/MacOS/$EXEC_NAME" 2>/dev/null || echo 0)"
-EXPECTED_MARKER="drover-cli-v2|${SOURCE_APP}|${SRC_SHORT_VER}|${SRC_BUILD_VER}|${SRC_MTIME}|${SIGNING_IDENTITY}|${SHIM_HASH}"
-CURRENT_MARKER="$(cat "$MARKER_FILE" 2>/dev/null || true)"
+SRC_SHIM_SHA="$(shasum -a 256 "$SHIM_PATH" | awk '{print $1}')"
+SRC_LAUNCHER_SHA="$(shasum -a 256 "$LAUNCHER_PATH" | awk '{print $1}')"
 
-if [[ "$FORCE_REBUILD" -eq 1 || "$CURRENT_MARKER" != "$EXPECTED_MARKER" || ! -x "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" ]]; then
-    echo "Preparing managed copy of $APP_NAME ($ENGINE, signing identity: $SIGNING_IDENTITY)..."
-    rm -f "$MARKER_FILE"
-    rm -rf "$MANAGED_APP"
-    ditto "$SOURCE_APP" "$MANAGED_APP"
-    resign_bundle_inside_out "$MANAGED_APP" "$EXEC_NAME"
-    printf '%s' "$EXPECTED_MARKER" > "$MARKER_FILE"
-fi
+NEED_PATCH=1
+if [[ "$FORCE_REINSTALL" -eq 0 && "$ALREADY_INSTALLED" -eq 1 ]]; then
+    rec_shim_sha="$(read_conf_value "$INSTALL_CONF" shim_sha256)"
+    rec_launcher_sha="$(read_conf_value "$INSTALL_CONF" launcher_sha256)"
+    cur_identity="$(read_conf_value "$INSTALL_CONF" signing_identity)"
+    cur_config_dir="$(read_conf_value "$INSTALL_CONF" config_dir)"
+    cur_profile_key="$(read_conf_value "$INSTALL_CONF" profile_key)"
 
-xattr -dr com.apple.quarantine "$MANAGED_APP" 2>/dev/null || true
-
-USER_DATA_DIR="$SUPPORT_DIR/UserData/$CHANNEL_KEY"
-LAUNCH_LOG="$SUPPORT_DIR/discord-launch.log"
-
-resign_downloaded_binaries_in_userdata "$USER_DATA_DIR"
-
-ENV_CMD=(env)
-
-if [[ -n "$PACKET_ENV_VALUE" ]]; then
-    ENV_CMD+=("DROVER_PACKET_PATH=$PACKET_ENV_VALUE")
-else
-    ENV_CMD+=(-u DROVER_PACKET_PATH)
-fi
-
-if [[ "$DEBUG_MODE" -eq 1 ]]; then
-    ENV_CMD+=("DROVER_DEBUG=1")
-else
-    ENV_CMD+=(-u DROVER_DEBUG)
-fi
-
-DISCORD_ARGS=()
-if [[ "$PROXY_MODE" == "direct" ]]; then
-    ENV_CMD+=(-u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY)
-else
-    ENV_CMD+=(
-        -u no_proxy -u NO_PROXY
-        "http_proxy=$ENV_PROXY_URL"
-        "https_proxy=$ENV_PROXY_URL"
-        "HTTP_PROXY=$ENV_PROXY_URL"
-        "HTTPS_PROXY=$ENV_PROXY_URL"
-    )
-    if [[ "$ENGINE" == "electron" ]]; then
-        DISCORD_ARGS+=("$CHROME_PROXY_ARG")
+    if [[ "$SRC_SHIM_SHA" == "$rec_shim_sha" \
+        && "$SRC_LAUNCHER_SHA" == "$rec_launcher_sha" \
+        && "$cur_identity" == "$SIGNING_IDENTITY" \
+        && "$cur_config_dir" == "$SUPPORT_DIR" \
+        && "$cur_profile_key" == "$CHANNEL_KEY" ]] \
+        && codesign --verify --deep --strict "$SOURCE_APP" >/dev/null 2>&1; then
+        NEED_PATCH=0
     fi
 fi
 
-if [[ "$ENGINE" == "electron" ]]; then
-    DISCORD_ARGS=("--user-data-dir=$USER_DATA_DIR" ${DISCORD_ARGS[@]+"${DISCORD_ARGS[@]}"})
-    if [[ "$DISABLE_GPU" -eq 1 ]]; then
-        DISCORD_ARGS+=(--disable-gpu)
+if [[ "$NEED_PATCH" -eq 0 ]]; then
+    echo "Updated settings in $SUPPORT_DIR (no re-signing needed)."
+    echo "  App:     $SOURCE_APP"
+    echo "  Mode:    $PROXY_MODE"
+    echo "  Packet:  enabled=$PACKET_ENABLED"
+    echo "  Debug:   $DEBUG_MODE"
+else
+    check_target_not_running
+    if [[ ! -w "$SOURCE_APP" || ! -w "$SOURCE_APP/Contents/MacOS" ]]; then
+        echo "Cannot modify $SOURCE_APP (bundle or Contents/MacOS is not writable). Run with sudo if it is root-owned." >&2
+        exit 1
     fi
+
+    if is_launcher_binary "$MAIN_EXEC"; then
+        if [[ ! -x "$ORIG_EXEC" ]] || is_launcher_binary "$ORIG_EXEC"; then
+            echo "Existing Drover install in $SOURCE_APP is incomplete ($ORIG_EXEC is missing or invalid)." >&2
+            echo "Run 'drover-cli.sh uninstall' or reinstall Discord from https://discord.com/download first." >&2
+            exit 1
+        fi
+    else
+        # Stage stock backup atomically so a failed copy never deletes an existing good backup
+        echo "Saving stock backup to $BACKUP_APP..."
+        BACKUP_STAGE="$BACKUP_APP.staging.$$"
+        BACKUP_OLD="$BACKUP_APP.old.$$"
+        rm -rf "$BACKUP_STAGE" "$BACKUP_OLD"
+        cp -cRp "$SOURCE_APP" "$BACKUP_STAGE" 2>/dev/null || ditto "$SOURCE_APP" "$BACKUP_STAGE"
+        if [[ ! -d "$BACKUP_STAGE" ]]; then
+            echo "Failed to create stock backup at $BACKUP_STAGE; aborting before modifying $SOURCE_APP." >&2
+            exit 1
+        fi
+        if [[ -d "$BACKUP_APP" ]]; then
+            mv "$BACKUP_APP" "$BACKUP_OLD"
+        fi
+        if ! mv "$BACKUP_STAGE" "$BACKUP_APP"; then
+            if [[ -d "$BACKUP_OLD" ]]; then
+                mv "$BACKUP_OLD" "$BACKUP_APP" 2>/dev/null || true
+            fi
+            rm -rf "$BACKUP_STAGE"
+            echo "Failed to finalize stock backup at $BACKUP_APP; aborting before modifying $SOURCE_APP." >&2
+            exit 1
+        fi
+        rm -rf "$BACKUP_OLD"
+        mv "$MAIN_EXEC" "$ORIG_EXEC"
+    fi
+
+    echo "Installing Drover in-place into $SOURCE_APP ($ENGINE, signing identity: $SIGNING_IDENTITY)..."
+    cp "$LAUNCHER_PATH" "$MAIN_EXEC"
+    chmod 755 "$MAIN_EXEC" "$ORIG_EXEC"
+    mkdir -p "$SOURCE_APP/Contents/Frameworks" "$SOURCE_APP/Contents/Resources"
+    cp "$SHIM_PATH" "$INSTALL_DYLIB"
+    chmod 755 "$INSTALL_DYLIB"
+
+    # Write drover-install.conf BEFORE signing so _CodeSignature/CodeResources seals cleanly.
+    # Store pre-sign SHA-256 of bundled shim and launcher so fast-path detection works even
+    # after codesign embeds the signing identity and entitlements into the installed copies.
+    printf 'profile_key=%s\nsigning_identity=%s\nconfig_dir=%s\nshim_sha256=%s\nlauncher_sha256=%s\n' \
+        "$CHANNEL_KEY" "$SIGNING_IDENTITY" "$SUPPORT_DIR" "$SRC_SHIM_SHA" "$SRC_LAUNCHER_SHA" > "$INSTALL_CONF"
+
+    resign_bundle_inside_out "$SOURCE_APP" "$EXEC_NAME"
+    codesign --verify --deep --strict "$SOURCE_APP"
+    xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
+
+    resign_downloaded_binaries_in_userdata "$USER_DATA_DIR"
+
+    # Clean up obsolete v1 Managed copy for this app if present (preserving UserData/)
+    if [[ -d "$SUPPORT_DIR/Managed/$APP_NAME" ]]; then
+        rm -rf "$SUPPORT_DIR/Managed/$APP_NAME" "$SUPPORT_DIR/Managed/$APP_NAME.drover-marker"
+    fi
+
+    echo "Installed Drover into $SOURCE_APP!"
+    echo "  Engine:   $ENGINE"
+    echo "  Mode:     $PROXY_MODE"
+    echo "  Backup:   $BACKUP_APP"
+    echo "  Open $APP_NAME normally from your Dock or Applications."
 fi
 
-ENV_CMD+=(
-    "DYLD_INSERT_LIBRARIES=$INSTALLED_SHIM"
-    "DROVER_CONFIG_DIR=$SUPPORT_DIR"
-    "DISCORD_USER_DATA_DIR=$USER_DATA_DIR"
-    "DROVER_MANAGED_ROOT=$MANAGED_APP"
-    "DROVER_SIGNING_IDENTITY=$SIGNING_IDENTITY"
-    "DROVER_ENTITLEMENTS_PATH=$ENTITLEMENTS_FULL"
-)
-
-echo "Launching $APP_NAME via Drover CLI..."
-echo "  Engine:     $ENGINE"
-echo "  Mode:       $PROXY_MODE"
-echo "  Managed:    $MANAGED_APP"
-echo "  User data:  $USER_DATA_DIR"
-echo "  Log file:   $LAUNCH_LOG"
-
-if [[ "$FOREGROUND" -eq 1 ]]; then
-    exec "${ENV_CMD[@]}" \
-        "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" ${DISCORD_ARGS[@]+"${DISCORD_ARGS[@]}"}
-else
-    "${ENV_CMD[@]}" \
-        "$MANAGED_APP/Contents/MacOS/$EXEC_NAME" ${DISCORD_ARGS[@]+"${DISCORD_ARGS[@]}"} > "$LAUNCH_LOG" 2>&1 &
-    PID=$!
-    echo "Started Discord (PID $PID)."
+if [[ "$OPEN_AFTER" -eq 1 ]]; then
+    open "$SOURCE_APP"
 fi

@@ -37,8 +37,10 @@ private final class LockedDataBox: @unchecked Sendable {
 
 enum SigningManager {
     static let localCertificateName = "Discord Drover Local Signing"
-    static let markerSchemaVersion = "drover-mac-v3"
+    static let launcherMarker = "discord-drover-macos-launcher-v1"
+    private static let launcherMarkerNeedle = Data("discord-drover-macos-launcher-v1".utf8)
     private static let dyldEntitlementNeedle = Data("<key>com.apple.security.cs.allow-dyld-environment-variables</key>".utf8)
+    private static let disableLibraryValidationNeedle = Data("<key>com.apple.security.cs.disable-library-validation</key>".utf8)
 
     static var currentMacOSVersion: OperatingSystemVersion {
         ProcessInfo.processInfo.operatingSystemVersion
@@ -52,7 +54,7 @@ enum SigningManager {
         return "\(v.majorVersion).\(v.minorVersion)"
     }
 
-    /// macOS 26+ (Tahoe / macOS 27+) refuses to launch or crashes the Electron renderer on ad-hoc signed Discord copies.
+    /// macOS 26+ (Tahoe / macOS 27+) refuses to launch or crashes the renderer on ad-hoc signed Discord copies.
     static func requiresCertificateByDefault(for version: OperatingSystemVersion = currentMacOSVersion) -> Bool {
         version.majorVersion >= 26
     }
@@ -125,6 +127,28 @@ enum SigningManager {
         }
 
         return result
+    }
+
+    /// Runs a shell script with macOS administrator authorization via `osascript` (used only when an app bundle
+    /// in `/Applications` is not writable by the current user).
+    static func runElevatedShellScript(_ shellCommand: String) throws {
+        let escapedForAppleScript = shellCommand
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(escapedForAppleScript)\" with administrator privileges"
+        let output = try runTool("/usr/bin/osascript", ["-e", script], allowFailure: true)
+        guard output.exitCode == 0 else {
+            if isUserCanceledOutput(output.combinedOutput) {
+                throw DroverError.message("Administrator authorization was canceled.")
+            }
+            throw DroverError.message(
+                "Could not update the application with administrator privileges: \(output.combinedOutput)"
+            )
+        }
+    }
+
+    static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     // MARK: - Identity Discovery & Cascade
@@ -252,7 +276,7 @@ enum SigningManager {
             }
 
             throw DroverError.signingCertificateRequired(
-                "macOS \(macOSVersion.majorVersion) requires a code-signing certificate to open a managed copy of Discord (ad-hoc copies are blocked or crash). " +
+                "macOS \(macOSVersion.majorVersion) requires a code-signing certificate for patched Discord apps (ad-hoc builds are blocked or crash). " +
                 "Click \"Create Local Certificate\" for an instant 1-click setup (no Xcode needed), or install a free Apple Development certificate via Xcode if your macOS build requires an Apple-issued certificate."
             )
         }
@@ -478,6 +502,169 @@ enum SigningManager {
         return lower.contains("cancel") || lower.contains("user interaction")
     }
 
+    // MARK: - In-Place Bundle Inspection & Backup Helpers
+
+    static func installConfigURL(in application: URL) -> URL {
+        application
+            .appendingPathComponent("Contents/Resources", isDirectory: true)
+            .appendingPathComponent("drover-install.conf")
+    }
+
+    static func installedShimURL(in application: URL) -> URL {
+        application
+            .appendingPathComponent("Contents/Frameworks", isDirectory: true)
+            .appendingPathComponent("libdrover.dylib")
+    }
+
+    static func readInstallConfig(in application: URL) -> [String: String] {
+        let url = installConfigURL(in: application)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return [:]
+        }
+        var values: [String: String] = [:]
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
+                continue
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                values[key] = value
+            }
+        }
+        return values
+    }
+
+    static func isDroverLauncherBinary(_ fileURL: URL) -> Bool {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: fileURL.path),
+              let attrs = try? fileManager.attributesOfItem(atPath: fileURL.path),
+              let size = attrs[.size] as? NSNumber,
+              size.uint64Value > 0,
+              size.uint64Value <= 4 * 1024 * 1024,
+              let data = try? Data(contentsOf: fileURL) else {
+            return false
+        }
+        return data.range(of: launcherMarkerNeedle) != nil
+    }
+
+    static func inspectInstallState(
+        for application: DiscordApplication,
+        bundledShim: URL?,
+        bundledLauncher: URL?,
+        expectedIdentity: SigningIdentity?,
+        supportDirectory: URL
+    ) -> DroverInstallState {
+        let fileManager = FileManager.default
+        guard let executableName = readInfoPlist(of: application.url)?["CFBundleExecutable"] as? String,
+              !executableName.isEmpty else {
+            return .notInstalled
+        }
+
+        let macOSDir = application.url.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let exeURL = macOSDir.appendingPathComponent(executableName)
+        let origURL = macOSDir.appendingPathComponent(executableName + "_orig")
+
+        guard isDroverLauncherBinary(exeURL) else {
+            return .notInstalled
+        }
+
+        let config = readInstallConfig(in: application.url)
+        let installedIdentity = config["signing_identity"] ?? ""
+        let installedProfile = config["profile_key"] ?? ""
+        let installedConfigDir = config["config_dir"] ?? ""
+        let installedShim = installedShimURL(in: application.url)
+
+        var needsReinstall = false
+        if !fileManager.isExecutableFile(atPath: origURL.path) || isDroverLauncherBinary(origURL) {
+            needsReinstall = true
+        }
+        if !fileManager.fileExists(atPath: installedShim.path) {
+            needsReinstall = true
+        }
+        if installedProfile != application.profileKey || installedConfigDir != supportDirectory.path {
+            needsReinstall = true
+        }
+        if let expectedIdentity, installedIdentity != expectedIdentity.hash {
+            needsReinstall = true
+        }
+        if !needsReinstall, let bundledShim {
+            guard let recordedShimHash = config["shim_sha256"],
+                  !recordedShimHash.isEmpty,
+                  let bundledShimHash = try? sha256Hex(of: bundledShim),
+                  bundledShimHash == recordedShimHash else {
+                return .installed(identity: installedIdentity, needsReinstall: true)
+            }
+        }
+        if !needsReinstall, let bundledLauncher {
+            guard let recordedLauncherHash = config["launcher_sha256"],
+                  !recordedLauncherHash.isEmpty,
+                  let bundledLauncherHash = try? sha256Hex(of: bundledLauncher),
+                  bundledLauncherHash == recordedLauncherHash else {
+                return .installed(identity: installedIdentity, needsReinstall: true)
+            }
+        }
+
+        return .installed(identity: installedIdentity, needsReinstall: needsReinstall)
+    }
+
+    /// Clones a bundle using zero-cost APFS copy-on-write (`/bin/cp -cR`) with fallback to `/usr/bin/ditto`.
+    static func cloneBundle(from source: URL, to destination: URL) throws {
+        let fileManager = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let staged = parent.appendingPathComponent(".\(destination.lastPathComponent).stage-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            if fileManager.fileExists(atPath: staged.path) {
+                try? fileManager.removeItem(at: staged)
+            }
+        }
+
+        let cpResult = try runTool("/bin/cp", ["-cRp", source.path, staged.path], allowFailure: true)
+        if cpResult.exitCode != 0 {
+            if fileManager.fileExists(atPath: staged.path) {
+                try? fileManager.removeItem(at: staged)
+            }
+            _ = try runTool("/usr/bin/ditto", [source.path, staged.path])
+        }
+
+        if fileManager.fileExists(atPath: destination.path) {
+            let old = parent.appendingPathComponent(".\(destination.lastPathComponent).old-\(UUID().uuidString)", isDirectory: true)
+            try fileManager.moveItem(at: destination, to: old)
+            do {
+                try fileManager.moveItem(at: staged, to: destination)
+                try? fileManager.removeItem(at: old)
+            } catch {
+                try? fileManager.moveItem(at: old, to: destination)
+                throw error
+            }
+        } else {
+            try fileManager.moveItem(at: staged, to: destination)
+        }
+    }
+
+    static func isBundleDirectlyWritable(_ application: URL) -> Bool {
+        let fileManager = FileManager.default
+        let contentsDir = application.appendingPathComponent("Contents", isDirectory: true)
+        let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+        let resourcesDir = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+        let frameworksDir = contentsDir.appendingPathComponent("Frameworks", isDirectory: true)
+        var writable =
+            fileManager.isWritableFile(atPath: application.path) &&
+            fileManager.isWritableFile(atPath: contentsDir.path) &&
+            fileManager.isWritableFile(atPath: macOSDir.path)
+        if fileManager.fileExists(atPath: resourcesDir.path) {
+            writable = writable && fileManager.isWritableFile(atPath: resourcesDir.path)
+        }
+        if fileManager.fileExists(atPath: frameworksDir.path) {
+            writable = writable && fileManager.isWritableFile(atPath: frameworksDir.path)
+        }
+        return writable
+    }
+
     // MARK: - Inside-Out Signing (Never `--deep`)
 
     private static let fullEntitlementsPlist = """
@@ -546,15 +733,6 @@ enum SigningManager {
         return (fullURL, gpuURL)
     }
 
-    static func signShim(_ shimURL: URL, identity: SigningIdentity) throws {
-        try codesign(
-            target: shimURL,
-            identity: identity,
-            entitlementsURL: nil,
-            useHardenedRuntime: false
-        )
-    }
-
     static func resignApplicationInsideOut(
         _ application: URL,
         identity: SigningIdentity,
@@ -619,9 +797,9 @@ enum SigningManager {
                 guard resolved.hasPrefix(resolvedContentsPrefix) else { continue }
                 let relativeInsideContents = String(resolved.dropFirst(resolvedContentsPrefix.count))
 
-                // Detect standalone Mach-O executables anywhere inside Contents/ (e.g. Phoenix's discord_media,
-                // updater_bootstrap, Contents/Helpers/*, secondary Contents/MacOS/*, chrome_crashpad_handler, ShipIt),
-                // excluding the root main executable and nested .app main executables (signed with their enclosing bundle).
+                // Detect standalone Mach-O executables anywhere inside Contents/ (including `<exe>_orig`,
+                // Phoenix's `discord_media`, `updater_bootstrap`, `Contents/Helpers/*`, `chrome_crashpad_handler`,
+                // `ShipIt`), excluding the root main executable and nested `.app` main executables.
                 if resolved != rootMainExecutableResolved,
                    !relativeInsideContents.contains(".app/Contents/MacOS/"),
                    fileManager.isExecutableFile(atPath: url.path),
@@ -673,7 +851,8 @@ enum SigningManager {
         if !standaloneExecutables.isEmpty {
             progress?("Signing helper binaries (\(standaloneExecutables.count))...")
             for exe in standaloneExecutables {
-                // Non-framework standalone executables (e.g. Phoenix discord_media, updater_bootstrap) need Drover entitlements.
+                // Non-framework standalone executables (including `<exe>_orig`, `discord_media`, `updater_bootstrap`)
+                // receive Drover's full entitlements so dyld injection, JIT, mic, camera, and Metal GPU work.
                 let exeEntitlements = exe.insideFramework ? nil : fullEntitlementsURL
                 try codesign(target: exe.url, identity: identity, entitlementsURL: exeEntitlements, useHardenedRuntime: true)
             }
@@ -695,6 +874,30 @@ enum SigningManager {
 
         progress?("Signing main Discord bundle...")
         try codesign(target: application, identity: identity, entitlementsURL: fullEntitlementsURL, useHardenedRuntime: true)
+    }
+
+    static func verifyDeepStrictSignature(of application: URL) -> Bool {
+        guard let output = try? runTool(
+            "/usr/bin/codesign",
+            ["--verify", "--deep", "--strict", application.path],
+            allowFailure: true
+        ) else {
+            return false
+        }
+        return output.exitCode == 0
+    }
+
+    static func assertDeepStrictSignature(of application: URL) throws {
+        let output = try runTool(
+            "/usr/bin/codesign",
+            ["--verify", "--deep", "--strict", application.path],
+            allowFailure: true
+        )
+        guard output.exitCode == 0 else {
+            throw DroverError.message(
+                "Code signature verification failed for \(application.lastPathComponent): \(output.combinedOutput)"
+            )
+        }
     }
 
     /// Scans `UserData/<profileKey>/` for downloaded Mach-O executables or nested `.app` bundles (such as in-app
@@ -762,7 +965,6 @@ enum SigningManager {
                         if seenResolved.insert(resolved).inserted {
                             nestedApps.append(url)
                         }
-                        // resignApplicationInsideOut handles the entire nested .app bundle cleanly.
                         walker.skipDescendants()
                     }
                     continue
@@ -845,7 +1047,8 @@ enum SigningManager {
         guard let tailData = try? handle.readToEnd(), !tailData.isEmpty else {
             return false
         }
-        return tailData.range(of: dyldEntitlementNeedle) != nil
+        return tailData.range(of: dyldEntitlementNeedle) != nil &&
+            tailData.range(of: disableLibraryValidationNeedle) != nil
     }
 
     private static func codesign(
@@ -874,11 +1077,7 @@ enum SigningManager {
         _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", url.path], allowFailure: true)
     }
 
-    static func copyBundleUsingDitto(from source: URL, to destination: URL) throws {
-        _ = try runTool("/usr/bin/ditto", [source.path, destination.path])
-    }
-
-    // MARK: - Rebuild Marker & Hashing
+    // MARK: - Info.plist & Hashing Helpers
 
     static func sha256Hex(of fileURL: URL) throws -> String {
         let data = try Data(contentsOf: fileURL)
@@ -893,35 +1092,6 @@ enum SigningManager {
             return nil
         }
         return plist
-    }
-
-    static func rebuildMarker(
-        for sourceApplication: URL,
-        identity: SigningIdentity,
-        bundledShim: URL
-    ) throws -> String {
-        let info = readInfoPlist(of: sourceApplication)
-        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "unknown"
-        let build = info?["CFBundleVersion"] as? String ?? "unknown"
-        let executableName = info?["CFBundleExecutable"] as? String ?? "Discord"
-        let executableURL = sourceApplication
-            .appendingPathComponent("Contents/MacOS", isDirectory: true)
-            .appendingPathComponent(executableName)
-        let attrs = try? FileManager.default.attributesOfItem(atPath: executableURL.path)
-        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let shimHash = try sha256Hex(of: bundledShim)
-        let engine = DiscordClientEngine.detect(in: sourceApplication).rawValue
-
-        return [
-            markerSchemaVersion,
-            sourceApplication.standardizedFileURL.path,
-            engine,
-            shortVersion,
-            build,
-            String(format: "%.3f", mtime),
-            identity.hash,
-            shimHash
-        ].joined(separator: "|")
     }
 
     // MARK: - Mach-O Inspection Helpers

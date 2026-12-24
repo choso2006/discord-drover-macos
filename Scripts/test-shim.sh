@@ -2,13 +2,22 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SHIM="${1:?Usage: Scripts/test-shim.sh /path/to/libdrover.dylib}"
+SHIM="${1:?Usage: Scripts/test-shim.sh /path/to/libdrover.dylib [/path/to/drover-launcher]}"
+LAUNCHER="${2:-}"
 
 if [[ ! -f "$SHIM" ]]; then
     echo "Shim dylib not found at $SHIM" >&2
     exit 1
 fi
 SHIM="$(cd "$(dirname "$SHIM")" && pwd)/$(basename "$SHIM")"
+
+if [[ -n "$LAUNCHER" ]]; then
+    if [[ ! -f "$LAUNCHER" ]]; then
+        echo "DroverLauncher binary not found at $LAUNCHER" >&2
+        exit 1
+    fi
+    LAUNCHER="$(cd "$(dirname "$LAUNCHER")" && pwd)/$(basename "$LAUNCHER")"
+fi
 
 TEMP_ROOT="$(mktemp -d)"
 HARNESS="$TEMP_ROOT/shim-harness"
@@ -169,4 +178,93 @@ if ! codesign -d --entitlements - --xml "$PHOENIX_CHILD" 2>/dev/null \
 fi
 echo "Verified spawned Phoenix child binary was re-signed with Drover entitlements."
 
-echo "All Drover shim integration tests passed."
+# 11. In-place DroverLauncher end-to-end test (Electron + Phoenix mock .app bundles, clean env)
+if [[ -n "$LAUNCHER" ]]; then
+    run_launcher_case() {
+        local label="$1"
+        local app_dir="$2"
+        local profile_key="$3"
+        local is_electron="$4"
+        local probe_mode="$5"
+        local log="$TEMP_ROOT/launcher-${profile_key}.log"
+        local pid status details
+
+        mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Frameworks" "$app_dir/Contents/Resources"
+        if [[ "$is_electron" == "1" ]]; then
+            mkdir -p "$app_dir/Contents/Frameworks/Electron Framework.framework"
+        fi
+
+        cp "$LAUNCHER" "$app_dir/Contents/MacOS/Discord"
+        cp "$HARNESS" "$app_dir/Contents/MacOS/Discord_orig"
+        cp "$SHIM" "$app_dir/Contents/Frameworks/libdrover.dylib"
+        chmod 755 \
+            "$app_dir/Contents/MacOS/Discord" \
+            "$app_dir/Contents/MacOS/Discord_orig" \
+            "$app_dir/Contents/Frameworks/libdrover.dylib"
+
+        printf 'profile_key=%s\nsigning_identity=-\nconfig_dir=%s\n' \
+            "$profile_key" "$CONFIG" > "$app_dir/Contents/Resources/drover-install.conf"
+
+        codesign --force --sign - --timestamp=none "$app_dir/Contents/Frameworks/libdrover.dylib"
+        codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" \
+            "$app_dir/Contents/MacOS/Discord_orig"
+        codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" \
+            "$app_dir/Contents/MacOS/Discord"
+
+        echo "Testing $label..."
+        env -i \
+            HOME="$TEMP_ROOT/launcher-home" \
+            PATH="/usr/bin:/bin" \
+            no_proxy="localhost" \
+            NO_PROXY="localhost" \
+            "$app_dir/Contents/MacOS/Discord" "$probe_mode" > "$log" 2>&1 &
+        pid=$!
+
+        for _ in {1..20}; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                set +e
+                wait "$pid"
+                status=$?
+                set -e
+                if [[ "$status" -eq 0 ]]; then
+                    cat "$log"
+                    return
+                fi
+                details="$(tail -c 1500 "$log" | tr '\n' ' ' | sed 's/::/--/g')"
+                echo "::error title=DroverLauncher E2E test failed::$label exited with status $status. $details"
+                cat "$log" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+
+        kill -9 "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        details="$(tail -c 1500 "$log" | tr '\n' ' ' | sed 's/::/--/g')"
+        echo "::error title=DroverLauncher E2E test timed out::$label timed out after 20 seconds. $details"
+        cat "$log" >&2
+        exit 1
+    }
+
+    mkdir -p "$TEMP_ROOT/launcher-home" "$CONFIG/Entitlements"
+    cp "$ENTITLEMENTS" "$CONFIG/Entitlements/drover-full.plist"
+    printf '[drover]\nproxy = http://user:pass@127.0.0.1:8080\n' > "$CONFIG/drover.ini"
+    printf 'packet_enabled=1\ndebug=1\n' > "$CONFIG/drover-prefs.conf"
+    printf 'launcher-pkt-ok' > "$CONFIG/drover-packet.bin"
+
+    run_launcher_case \
+        "DroverLauncher E2E (Mock Electron bundle, clean env)" \
+        "$TEMP_ROOT/MockElectron.app" \
+        "MockElectron" \
+        "1" \
+        "launcher-probe"
+
+    run_launcher_case \
+        "DroverLauncher E2E (Mock Phoenix/Native bundle, clean env)" \
+        "$TEMP_ROOT/MockPhoenix.app" \
+        "MockPhoenix" \
+        "0" \
+        "launcher-probe-phoenix"
+fi
+
+echo "All Drover shim and launcher integration tests passed."
