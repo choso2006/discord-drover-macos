@@ -22,6 +22,11 @@ struct ConnectionTestReport: Equatable, Sendable {
 }
 
 enum ConnectionTester {
+    private enum Outcome<Value, Failure> {
+        case success(Value)
+        case failure(Failure)
+    }
+
     private static let tcpTimeoutSeconds: TimeInterval = 3.5
     private static let udpTimeoutSeconds: TimeInterval = 2.0
     private static let maxUDPPacketBytes: Int = 65507
@@ -646,7 +651,7 @@ enum ConnectionTester {
         fd: Int32,
         atyp: UInt8,
         deadline: TimeInterval
-    ) -> Result<Void, String> {
+    ) -> Outcome<Void, String> {
         switch atyp {
         case 0x01: // IPv4 (4 bytes) + port (2 bytes)
             switch recvExact(fd: fd, count: 6, deadline: deadline) {
@@ -925,7 +930,7 @@ enum ConnectionTester {
         host: String,
         port: UInt16,
         timeoutSeconds: TimeInterval
-    ) -> Result<Int32, String> {
+    ) -> Outcome<Int32, String> {
         let cleanHost = stripIPv6Brackets(host)
         guard !cleanHost.isEmpty, port > 0 else {
             return .failure("Host or port is invalid")
@@ -1100,7 +1105,7 @@ enum ConnectionTester {
         return 0
     }
 
-    private static func recvExact(fd: Int32, count: Int, deadline: TimeInterval) -> Result<[UInt8], Int32> {
+    private static func recvExact(fd: Int32, count: Int, deadline: TimeInterval) -> Outcome<[UInt8], Int32> {
         var buffer = [UInt8](repeating: 0, count: count)
         var totalRead = 0
         while totalRead < count {
@@ -1137,7 +1142,7 @@ enum ConnectionTester {
         fd: Int32,
         maxBytes: Int,
         deadline: TimeInterval
-    ) -> Result<Data, Int32> {
+    ) -> Outcome<Data, Int32> {
         var collected = Data()
         collected.reserveCapacity(512)
         var chunk = [UInt8](repeating: 0, count: 1024)
