@@ -77,8 +77,15 @@ else
 fi
 
 EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$DISCORD/Contents/Info.plist" 2>/dev/null || echo Discord)"
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DISCORD/Contents/Info.plist" 2>/dev/null || true)"
+if [[ -z "$BUNDLE_ID" ]]; then
+    BUNDLE_ID="$(defaults read "$DISCORD/Contents/Info.plist" CFBundleIdentifier 2>/dev/null || true)"
+fi
 MAIN_EXEC="$DISCORD/Contents/MacOS/$EXEC_NAME"
 ORIG_EXEC="$DISCORD/Contents/MacOS/${EXEC_NAME}_orig"
+
+echo "Stock Discord entitlements (first 40 lines):"
+codesign -d --entitlements :- "$DISCORD" 2>&1 | head -n 40 || true
 
 # Save clean APFS CoW backup (fallback to ditto) before in-place install
 cp -cRp "$DISCORD" "$BACKUP" 2>/dev/null || ditto "$DISCORD" "$BACKUP"
@@ -89,6 +96,8 @@ cat > "$ENTITLEMENTS_FULL" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
@@ -136,9 +145,13 @@ sign_target() {
     local target="$1"
     local use_runtime="${2:-0}"
     local entitlements_file="${3:-}"
+    local identifier="${4:-}"
     local args=(--force --sign "$SIGNING_IDENTITY" --timestamp=none)
     if [[ "$use_runtime" == "1" && "$SIGNING_IDENTITY" != "-" ]]; then
         args+=(--options runtime)
+    fi
+    if [[ -n "$identifier" ]]; then
+        args+=(--identifier "$identifier")
     fi
     if [[ -n "$entitlements_file" ]]; then
         args+=(--entitlements "$entitlements_file")
@@ -166,7 +179,7 @@ cp "$SHIM" "$DISCORD/Contents/Frameworks/libdrover.dylib"
 chmod 755 "$DISCORD/Contents/Frameworks/libdrover.dylib"
 
 # Write drover-install.conf BEFORE signing so _CodeSignature/CodeResources seals cleanly
-printf 'profile_key=Discord\nsigning_identity=%s\nconfig_dir=%s\n' \
+printf 'install_format=2\nprofile_key=Discord\nsigning_identity=%s\nconfig_dir=%s\n' \
     "$SIGNING_IDENTITY" "$CONFIG" > "$DISCORD/Contents/Resources/drover-install.conf"
 
 printf '[drover]\nproxy = \n' > "$CONFIG/drover.ini"
@@ -202,6 +215,8 @@ while IFS= read -r helper_bin; do
     if file -b "$helper_bin" | grep -q "Mach-O"; then
         if [[ "$helper_bin" == *".framework/"* ]]; then
             sign_target "$helper_bin" 1 ""
+        elif [[ "$helper_bin" == "$ORIG_EXEC" && -n "$BUNDLE_ID" ]]; then
+            sign_target "$helper_bin" 1 "$ENTITLEMENTS_FULL" "$BUNDLE_ID"
         else
             sign_target "$helper_bin" 1 "$ENTITLEMENTS_FULL"
         fi
@@ -236,6 +251,32 @@ done < <(
 # 4. Sign main Discord.app bundle last (signs Contents/MacOS/$EXEC_NAME and seals CodeResources) and verify deep signature
 sign_target "$DISCORD" 1 "$ENTITLEMENTS_FULL"
 codesign --verify --deep --strict "$DISCORD"
+
+INSTALL_CONF="$DISCORD/Contents/Resources/drover-install.conf"
+if ! grep -Fq 'install_format=2' "$INSTALL_CONF"; then
+    echo "::error title=Install format verification failed::Expected $INSTALL_CONF to contain install_format=2." >&2
+    cat "$INSTALL_CONF" >&2 || true
+    exit 1
+fi
+
+EXPECTED_BUNDLE_ID="${BUNDLE_ID:-com.hnc.Discord}"
+if [[ -z "$SOURCE_DISCORD_APP" ]]; then
+    EXPECTED_BUNDLE_ID="com.hnc.Discord"
+fi
+
+APP_CS_INFO="$(codesign -dv "$DISCORD" 2>&1)"
+ORIG_CS_INFO="$(codesign -dv "$ORIG_EXEC" 2>&1)"
+APP_CS_ID="$(printf '%s\n' "$APP_CS_INFO" | awk -F= '$1 == "Identifier" && !found { print $2; found=1 }')"
+ORIG_CS_ID="$(printf '%s\n' "$ORIG_CS_INFO" | awk -F= '$1 == "Identifier" && !found { print $2; found=1 }')"
+
+if [[ "$APP_CS_ID" != "$EXPECTED_BUNDLE_ID" || "$ORIG_CS_ID" != "$EXPECTED_BUNDLE_ID" ]]; then
+    echo "::error title=Codesign identifier mismatch::Expected both Discord.app and ${EXEC_NAME}_orig to have Identifier=$EXPECTED_BUNDLE_ID (got app='$APP_CS_ID', orig='$ORIG_CS_ID')." >&2
+    printf '%s\n' "$APP_CS_INFO" >&2
+    printf '%s\n' "$ORIG_CS_INFO" >&2
+    exit 1
+fi
+
+echo "Verified drover-install.conf (install_format=2) and matching codesign Identifier=$APP_CS_ID on both Discord.app and ${EXEC_NAME}_orig."
 
 echo "Launching patched Discord directly with ZERO DYLD/DROVER/DISCORD env vars and ZERO arguments..."
 env -i \

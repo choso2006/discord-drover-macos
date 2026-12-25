@@ -20,7 +20,9 @@ struct ContentView: View {
                     runningDiscordBanner(for: pendingAction)
                 }
 
-                if controller.needsSigningCertificate {
+                if controller.needsSigningCertificate ||
+                    controller.isInstalledAdHoc ||
+                    (!controller.hasValidSigningCertificate && controller.signingPreference == .automatic) {
                     certificateNeededBanner
                 }
 
@@ -484,12 +486,19 @@ struct ContentView: View {
     private var certificateNeededBanner: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("One-Time Signing Certificate Needed")
-                    .font(.headline)
-                    .foregroundStyle(aeroBlueGradient)
                 Text(
-                    "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate for patched Discord apps. " +
-                    "Create a local certificate in one click (no Xcode needed), or use a free Apple Development certificate."
+                    controller.isMacOS26OrNewer
+                        ? "One-Time Signing Certificate Needed"
+                        : "Signing Certificate Needed for Keybinds & Screen Sharing"
+                )
+                .font(.headline)
+                .foregroundStyle(aeroBlueGradient)
+                Text(
+                    controller.isMacOS26OrNewer
+                        ? "macOS \(SigningManager.currentMacOSVersionString) requires a trusted code-signing certificate so patched Discord launches cleanly and keeps Keybinds (Input Monitoring / Accessibility) and Screen Sharing working. Create a local certificate in one click (no Xcode needed), or use a free Apple Development certificate."
+                        : (controller.isInstalledAdHoc
+                            ? "This Discord install is currently ad-hoc signed, which blocks macOS Keybinds (Input Monitoring / Accessibility) and Screen Sharing. Create a trusted local certificate in one click (no Xcode needed) and reinstall so macOS permissions work reliably."
+                            : "A trusted local code-signing certificate lets macOS Keybinds (Input Monitoring / Accessibility), Screen Sharing, and Microphone permissions work cleanly with patched Discord and stay remembered across updates. Create one in one click (no Xcode needed), or click Install to set it up automatically.")
                 )
                 .font(.callout)
                 .foregroundStyle(aeroGreenGradient)
@@ -497,8 +506,16 @@ struct ContentView: View {
             }
 
             HStack(spacing: 10) {
-                Button("Create Local Certificate") {
-                    controller.createLocalCertificate()
+                Button(
+                    controller.installState.isInstalled
+                        ? "Create Certificate & Reinstall"
+                        : "Create Local Certificate"
+                ) {
+                    if controller.installState.isInstalled {
+                        controller.createCertificateAndReinstall()
+                    } else {
+                        controller.createLocalCertificate()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(controller.busy)
@@ -711,7 +728,7 @@ struct ContentView: View {
                                 }
                             }
                             Divider()
-                            Text("Ad-Hoc (-)\(controller.isMacOS26OrNewer ? " — Not recommended on macOS 26+" : "")")
+                            Text("Ad-Hoc (-)\(controller.isMacOS26OrNewer ? " — Blocked on macOS 26+" : " — Breaks Keybinds & Screen Sharing")")
                                 .tag(SigningPreference.adHoc)
                         }
                         .disabled(controller.busy)
@@ -733,6 +750,43 @@ struct ContentView: View {
 
                         Button("Certificate Guide...") {
                             showCertificateGuide = true
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                // Permissions (Keybinds & Screen Sharing)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Permissions (Keybinds & Screen Sharing)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(aeroGreenGradient)
+
+                    Text("If global keybinds or screen sharing stop working, reset macOS permissions for Discord, reopen Discord, and check macOS Privacy & Security.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Button("Reset Permissions") {
+                            controller.resetSelectedAppPermissions()
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.busy || controller.selectedApplication == nil)
+
+                        Button("Input Monitoring") {
+                            controller.openPrivacySettings(pane: "Privacy_ListenEvent")
+                        }
+                        .controlSize(.small)
+
+                        Button("Accessibility") {
+                            controller.openPrivacySettings(pane: "Privacy_Accessibility")
+                        }
+                        .controlSize(.small)
+
+                        Button("Screen Recording") {
+                            controller.openPrivacySettings(pane: "Privacy_ScreenCapture")
                         }
                         .controlSize(.small)
                     }
@@ -844,7 +898,7 @@ private struct CertificateGuideSheet: View {
 
             Text(
                 "When Discord Drover installs into your Discord app, it saves an instant APFS backup of the unmodified app and re-signs the patched bundle. " +
-                "macOS 26+ requires a trusted certificate instead of ad-hoc signing."
+                "A trusted certificate is needed on all macOS versions so Keybinds (Input Monitoring / Accessibility) and Screen Sharing work reliably, and is required for launch on macOS 26+."
             )
             .font(.callout)
             .foregroundStyle(

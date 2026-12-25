@@ -79,16 +79,18 @@ For Discord Phoenix and Discord's Rust updater (`updater_client`), `libdrover.dy
 
 ### <img src="docs/headings/h3-code-signing.svg" alt="Code signing on macOS 13-15 vs. macOS 26 / 27">
 
-On macOS 13, 14, and 15, ad-hoc signing works without extra setup. On macOS 26 / 27, Apple blocks ad-hoc signed copies of Electron/Discord or crashes the renderer.
+On all macOS versions (13 through 27), Drover automatically creates and trusts a 1-click Local Signing Certificate (`"Discord Drover Local Signing"`) during `Install` when Code Signing is set to `Automatic` and no certificate is found yet. Signing with a trusted certificate ensures macOS **Keybinds** (Input Monitoring / Accessibility), **Screen Sharing** (Screen & System Audio Recording), and **Microphone** permissions work cleanly with patched Discord and stay remembered across Discord updates.
+
+Ad-hoc signing (`-`) is still available as an opt-in fallback under `Advanced & Troubleshooting -> Code Signing` on macOS 13–15, but ad-hoc signatures break macOS Input Monitoring and Screen Recording (because macOS pins the launcher binary's CDHash instead of the bundle identifier), and macOS 26 / 27 blocks ad-hoc signed copies of Electron/Discord or crashes the renderer.
 
 > [!TIP]
-> On macOS 26 / 27, you have two ways to sign without a paid developer account:
-> 1. Local signing certificate (no Xcode needed): click `Create Local Certificate` in the warning banner (or under `Advanced & Troubleshooting`), approve the Touch ID / password prompt so macOS trusts `"Discord Drover Local Signing"` in your login Keychain, then click `Install`.
+> You have two ways to sign without a paid developer account:
+> 1. Local signing certificate (default, no Xcode needed): click `Install` (or `Create Local Certificate` in the banner / `Advanced & Troubleshooting`) and approve the Touch ID / password prompt once so macOS trusts `"Discord Drover Local Signing"` in your login Keychain.
 > 2. Free Apple Development certificate: if your macOS build insists on an Apple-issued cert, open Xcode -> `Settings -> Accounts`, sign in with any free Apple ID ($99 membership not required), go to `Manage Certificates -> + -> Apple Development`, and click `Install` again (pick `Always Allow` when Keychain prompts for `codesign`).
 
 In Automatic mode, Drover picks the first valid signing identity in this order:
 
-`Apple Development` -> `Developer ID Application` -> `Apple Distribution` -> `Discord Drover Local Signing` -> ad-hoc (`-`, on macOS < 26)
+`Apple Development` -> `Developer ID Application` -> `Apple Distribution` -> `Discord Drover Local Signing` (auto-created on Install)
 
 ## <img src="docs/headings/h2-troubleshooting.svg" alt="Troubleshooting">
 
@@ -98,6 +100,11 @@ Open `System Settings -> Privacy & Security` and click `Open Anyway`, or strip q
 ```bash
 xattr -dr com.apple.quarantine "/Applications/Discord Drover.app"
 ```
+
+### <img src="docs/headings/h3-keybinds-screenshare.svg" alt="Keybinds or Screen Sharing not working">
+1. Open `Discord Drover`. If the signing certificate banner is visible (for example, if Discord was previously installed with ad-hoc signing or an older Drover build), click `Create Certificate & Reinstall` so Discord is signed with a trusted certificate and matching bundle identifier.
+2. If permissions are still stale, expand `Advanced & Troubleshooting -> Permissions (Keybinds & Screen Sharing)` and click `Reset Permissions`, then quit and reopen Discord.
+3. Use the `Input Monitoring`, `Accessibility`, and `Screen Recording` buttons (or open `System Settings -> Privacy & Security`) to make sure `Discord` is enabled under **Input Monitoring**, **Accessibility**, and **Screen & System Audio Recording**, then restart Discord.
 
 ### <img src="docs/headings/h3-microphone.svg" alt="Microphone does not pick up voice">
 Check `System Settings -> Privacy & Security -> Microphone`, make sure `Discord` is enabled, and restart Discord.

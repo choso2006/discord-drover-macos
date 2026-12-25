@@ -37,7 +37,16 @@ private final class LockedDataBox: @unchecked Sendable {
 
 enum SigningManager {
     static let localCertificateName = "Discord Drover Local Signing"
+    static let currentInstallFormat = "2"
     static let launcherMarker = "discord-drover-macos-launcher-v1"
+    static let tccPermissionServices: [String] = [
+        "ScreenCapture",
+        "AudioCapture",
+        "ListenEvent",
+        "Accessibility",
+        "Microphone",
+        "Camera"
+    ]
     private static let launcherMarkerNeedle = Data("discord-drover-macos-launcher-v1".utf8)
     private static let dyldEntitlementNeedle = Data("<key>com.apple.security.cs.allow-dyld-environment-variables</key>".utf8)
     private static let disableLibraryValidationNeedle = Data("<key>com.apple.security.cs.disable-library-validation</key>".utf8)
@@ -246,8 +255,8 @@ enum SigningManager {
         switch preference {
         case .adHoc:
             let warning = needsCert
-                ? "Ad-hoc signing is selected on macOS \(macOSVersion.majorVersion). If Discord fails to open or crashes, create a Local Signing Certificate or switch Signing to Automatic."
-                : nil
+                ? "Ad-hoc signing is selected on macOS \(macOSVersion.majorVersion). Ad-hoc signing blocks macOS Keybinds (Input Monitoring / Accessibility) and Screen Sharing, and Discord may fail to open or crash on macOS \(macOSVersion.majorVersion)+. Create a Local Signing Certificate or switch Code Signing to Automatic."
+                : "Ad-hoc signing is selected. Ad-hoc signing blocks macOS Keybinds (Input Monitoring / Accessibility) and Screen Sharing because macOS cannot match the launcher and Discord binary. Create a Local Signing Certificate and switch Code Signing to Automatic."
             return SigningResolution(identity: .adHoc, isFallbackAdHoc: false, warning: warning)
 
         case .specific(let hash):
@@ -277,7 +286,7 @@ enum SigningManager {
                 return SigningResolution(
                     identity: .adHoc,
                     isFallbackAdHoc: true,
-                    warning: "Using ad-hoc signing on macOS \(macOSVersion.majorVersion). Creating a Local Signing Certificate keeps microphone permission remembered across updates."
+                    warning: "Using ad-hoc signing on macOS \(macOSVersion.majorVersion). Ad-hoc signing blocks macOS Keybinds (Input Monitoring / Accessibility) and Screen Sharing. Create a Local Signing Certificate so macOS permissions work and stay remembered across updates."
                 )
             }
 
@@ -552,6 +561,100 @@ enum SigningManager {
         return lower.contains("cancel") || lower.contains("user interaction")
     }
 
+    // MARK: - macOS TCC Permission Helpers
+
+    /// Best-effort cleanup of stale macOS TCC entries for a bundle identifier (for example when
+    /// transitioning from stock Discord Inc. or ad-hoc signing to a Local Signing Certificate,
+    /// or when restoring stock Discord). Never throws.
+    static func resetTCCPermissions(bundleIdentifier: String?) {
+        guard let trimmed = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return
+        }
+        for service in tccPermissionServices {
+            _ = try? runTool(
+                "/usr/bin/tccutil",
+                ["reset", service, trimmed],
+                allowFailure: true
+            )
+        }
+    }
+
+    static func lastSigningIdentityURL(for profileKey: String, in supportDirectory: URL) -> URL {
+        supportDirectory
+            .appendingPathComponent("SigningState", isDirectory: true)
+            .appendingPathComponent("\(profileKey).identity")
+    }
+
+    static func readLastSigningIdentity(for profileKey: String, in supportDirectory: URL) -> String? {
+        let stateURL = lastSigningIdentityURL(for: profileKey, in: supportDirectory)
+        if let text = try? String(contentsOf: stateURL, encoding: .utf8) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        let legacyStampURL = supportDirectory
+            .appendingPathComponent("UserData", isDirectory: true)
+            .appendingPathComponent(profileKey, isDirectory: true)
+            .appendingPathComponent(".drover-signing-id")
+        if let text = try? String(contentsOf: legacyStampURL, encoding: .utf8) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    static func writeLastSigningIdentity(_ identityHash: String, for profileKey: String, in supportDirectory: URL) {
+        let stateURL = lastSigningIdentityURL(for: profileKey, in: supportDirectory)
+        try? FileManager.default.createDirectory(
+            at: stateURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? identityHash.write(to: stateURL, atomically: true, encoding: .utf8)
+    }
+
+    static func clearLastSigningIdentity(for profileKey: String, in supportDirectory: URL) {
+        let stateURL = lastSigningIdentityURL(for: profileKey, in: supportDirectory)
+        try? FileManager.default.removeItem(at: stateURL)
+        let legacyStampURL = supportDirectory
+            .appendingPathComponent("UserData", isDirectory: true)
+            .appendingPathComponent(profileKey, isDirectory: true)
+            .appendingPathComponent(".drover-signing-id")
+        try? FileManager.default.removeItem(at: legacyStampURL)
+    }
+
+    /// Returns `true` when patching should reset stale TCC entries (e.g. first-time install over
+    /// stock Discord or switching signing identities), and `false` when re-patching with the exact
+    /// same non-ad-hoc certificate (including after a Discord Squirrel auto-update).
+    static func shouldResetTCCAfterPatch(
+        targetWasStock: Bool,
+        previousBundleIdentity: String?,
+        previousRecordedIdentity: String?,
+        newIdentity: SigningIdentity
+    ) -> Bool {
+        if let prev = previousBundleIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !prev.isEmpty {
+            return prev.caseInsensitiveCompare(newIdentity.hash) != .orderedSame
+        }
+        if targetWasStock {
+            if !newIdentity.isAdHoc,
+               let recorded = previousRecordedIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !recorded.isEmpty,
+               recorded.caseInsensitiveCompare(newIdentity.hash) == .orderedSame {
+                return false
+            }
+            return true
+        }
+        if let recorded = previousRecordedIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !recorded.isEmpty {
+            return recorded.caseInsensitiveCompare(newIdentity.hash) != .orderedSame
+        }
+        return true
+    }
+
     // MARK: - In-Place Bundle Inspection & Backup Helpers
 
     static func installConfigURL(in application: URL) -> URL {
@@ -625,6 +728,7 @@ enum SigningManager {
         let installedIdentity = config["signing_identity"] ?? ""
         let installedProfile = config["profile_key"] ?? ""
         let installedConfigDir = config["config_dir"] ?? ""
+        let installedFormat = config["install_format"] ?? ""
         let installedShim = installedShimURL(in: application.url)
 
         var needsReinstall = false
@@ -635,6 +739,9 @@ enum SigningManager {
             needsReinstall = true
         }
         if installedProfile != application.profileKey || installedConfigDir != supportDirectory.path {
+            needsReinstall = true
+        }
+        if installedFormat != currentInstallFormat {
             needsReinstall = true
         }
         if let expectedIdentity, installedIdentity != expectedIdentity.hash {
@@ -727,6 +834,8 @@ enum SigningManager {
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
     <plist version="1.0">
     <dict>
+        <key>com.apple.security.automation.apple-events</key>
+        <true/>
         <key>com.apple.security.cs.allow-jit</key>
         <true/>
         <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
@@ -776,6 +885,8 @@ enum SigningManager {
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
     <plist version="1.0">
     <dict>
+        <key>com.apple.security.automation.apple-events</key>
+        <true/>
         <key>com.apple.security.cs.allow-jit</key>
         <true/>
         <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
@@ -863,11 +974,24 @@ enum SigningManager {
 
         let contentsURL = application.appendingPathComponent("Contents", isDirectory: true)
         let resolvedContentsPrefix = contentsURL.resolvingSymlinksInPath().path + "/"
-        let rootExecutableName = readInfoPlist(of: application)?["CFBundleExecutable"] as? String
+        let rootInfoPlist = readInfoPlist(of: application)
+        let rootExecutableName = rootInfoPlist?["CFBundleExecutable"] as? String
+        let rootBundleIdentifier: String? = {
+            guard let raw = rootInfoPlist?["CFBundleIdentifier"] as? String else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
         let rootMainExecutableResolved = rootExecutableName.map {
             contentsURL
                 .appendingPathComponent("MacOS", isDirectory: true)
                 .appendingPathComponent($0)
+                .resolvingSymlinksInPath()
+                .path
+        }
+        let rootOrigExecutableResolved = rootExecutableName.map {
+            contentsURL
+                .appendingPathComponent("MacOS", isDirectory: true)
+                .appendingPathComponent($0 + "_orig")
                 .resolvingSymlinksInPath()
                 .path
         }
@@ -970,8 +1094,21 @@ enum SigningManager {
             for exe in standaloneExecutables {
                 // Non-framework standalone executables (including `<exe>_orig`, `discord_media`, `updater_bootstrap`)
                 // receive Drover's full entitlements so dyld injection, JIT, mic, camera, and Metal GPU work.
+                // Stamp `<exe>_orig` with the app's CFBundleIdentifier so its Designated Requirement matches
+                // the main `.app` bundle for macOS TCC (Input Monitoring, Accessibility, Screen Recording).
                 let exeEntitlements = exe.insideFramework ? nil : fullEntitlementsURL
-                try codesign(target: exe.url, identity: identity, entitlementsURL: exeEntitlements, useHardenedRuntime: true)
+                let exeIdentifier: String? =
+                    (rootOrigExecutableResolved != nil &&
+                     exe.url.resolvingSymlinksInPath().path == rootOrigExecutableResolved)
+                    ? rootBundleIdentifier
+                    : nil
+                try codesign(
+                    target: exe.url,
+                    identity: identity,
+                    entitlementsURL: exeEntitlements,
+                    useHardenedRuntime: true,
+                    identifier: exeIdentifier
+                )
             }
         }
 
@@ -1172,11 +1309,15 @@ enum SigningManager {
         target: URL,
         identity: SigningIdentity,
         entitlementsURL: URL?,
-        useHardenedRuntime: Bool
+        useHardenedRuntime: Bool,
+        identifier: String? = nil
     ) throws {
         var arguments = ["--force", "--sign", identity.hash, "--timestamp=none"]
         if useHardenedRuntime && !identity.isAdHoc {
             arguments += ["--options", "runtime"]
+        }
+        if let identifier, !identifier.isEmpty {
+            arguments += ["--identifier", identifier]
         }
         if let entitlementsURL {
             arguments += ["--entitlements", entitlementsURL.path]

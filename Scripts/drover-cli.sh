@@ -16,6 +16,7 @@ FORCE_REINSTALL=0
 OPEN_AFTER=0
 
 LAUNCHER_MARKER="discord-drover-macos-launcher-v1"
+INSTALL_FORMAT="2"
 
 usage() {
     cat <<'EOF'
@@ -191,6 +192,11 @@ if [[ -n "$PLIST_EXEC" ]]; then
     EXEC_NAME="$PLIST_EXEC"
 fi
 
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SOURCE_APP/Contents/Info.plist" 2>/dev/null || true)"
+if [[ -z "$BUNDLE_ID" ]]; then
+    BUNDLE_ID="$(defaults read "$SOURCE_APP/Contents/Info.plist" CFBundleIdentifier 2>/dev/null || true)"
+fi
+
 ENGINE="phoenix"
 if [[ -d "$SOURCE_APP/Contents/Frameworks/Electron Framework.framework" ]]; then
     ENGINE="electron"
@@ -203,6 +209,8 @@ INSTALL_CONF="$SOURCE_APP/Contents/Resources/drover-install.conf"
 BACKUP_DIR="$SUPPORT_DIR/Backups"
 BACKUP_APP="$BACKUP_DIR/$CHANNEL_KEY.app"
 USER_DATA_DIR="$SUPPORT_DIR/UserData/$CHANNEL_KEY"
+SIGNING_STATE_DIR="$SUPPORT_DIR/SigningState"
+SIGNING_STATE_FILE="$SIGNING_STATE_DIR/$CHANNEL_KEY.identity"
 ENTITLEMENTS_DIR="$SUPPORT_DIR/Entitlements"
 ENTITLEMENTS_FULL="$ENTITLEMENTS_DIR/drover-full.plist"
 ENTITLEMENTS_GPU="$ENTITLEMENTS_DIR/drover-gpu.plist"
@@ -286,10 +294,23 @@ pick_signing_identity() {
     macos_major="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || echo 15)"
     if [[ "$macos_major" =~ ^[0-9]+$ ]] && (( 10#$macos_major >= 26 )); then
         echo "Warning: No codesigning certificate found on macOS $macos_major." >&2
-        echo "macOS 26+ may block ad-hoc signed copies of Discord." >&2
+        echo "macOS 26+ may block ad-hoc signed copies of Discord, and ad-hoc signing blocks Keybinds & Screen Sharing." >&2
         echo "Open Discord Drover.app -> Advanced & Troubleshooting -> Create Local Certificate, or pass --identity." >&2
+    else
+        echo "Warning: No codesigning certificate found; falling back to ad-hoc signing (-)." >&2
+        echo "Ad-hoc signing blocks macOS Keybinds (Input Monitoring / Accessibility) and Screen Sharing." >&2
+        echo "Open Discord Drover.app -> Create Local Certificate, or pass --identity." >&2
     fi
     printf '%s' "-"
+}
+
+reset_tcc_permissions() {
+    local bundle_id="$1"
+    [[ -n "$bundle_id" ]] || return 0
+    local service
+    for service in ScreenCapture AudioCapture ListenEvent Accessibility Microphone Camera; do
+        /usr/bin/tccutil reset "$service" "$bundle_id" >/dev/null 2>&1 || true
+    done
 }
 
 write_drover_entitlements() {
@@ -299,6 +320,8 @@ write_drover_entitlements() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
@@ -350,6 +373,8 @@ write_restore_entitlements() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
@@ -394,9 +419,13 @@ sign_target() {
     local target="$1"
     local use_runtime="${2:-0}"
     local entitlements_file="${3:-}"
+    local identifier="${4:-}"
     local args=(--force --sign "$SIGNING_IDENTITY" --timestamp=none)
     if [[ "$use_runtime" == "1" && "$SIGNING_IDENTITY" != "-" ]]; then
         args+=(--options runtime)
+    fi
+    if [[ -n "$identifier" ]]; then
+        args+=(--identifier "$identifier")
     fi
     if [[ -n "$entitlements_file" ]]; then
         args+=(--entitlements "$entitlements_file")
@@ -416,11 +445,17 @@ is_main_framework_binary() {
 }
 
 resign_bundle_inside_out() {
-    local app_bundle="$1"
+    local app_bundle="${1%/}"
     local main_exec_name="$2"
     local full_ent="${3:-$ENTITLEMENTS_FULL}"
     local gpu_ent="${4:-$ENTITLEMENTS_GPU}"
     local main_exec_path="$app_bundle/Contents/MacOS/$main_exec_name"
+    local orig_exec_path="$app_bundle/Contents/MacOS/${main_exec_name}_orig"
+    local bundle_id
+    bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_bundle/Contents/Info.plist" 2>/dev/null || true)"
+    if [[ -z "$bundle_id" ]]; then
+        bundle_id="$(defaults read "$app_bundle/Contents/Info.plist" CFBundleIdentifier 2>/dev/null || true)"
+    fi
 
     xattr -cr "$app_bundle" 2>/dev/null || true
 
@@ -449,6 +484,8 @@ resign_bundle_inside_out() {
         if file -b "$helper_bin" | grep -q "Mach-O"; then
             if [[ "$helper_bin" == *".framework/"* ]]; then
                 sign_target "$helper_bin" 1 ""
+            elif [[ "$helper_bin" == "$orig_exec_path" && -n "$bundle_id" ]]; then
+                sign_target "$helper_bin" 1 "$full_ent" "$bundle_id"
             else
                 sign_target "$helper_bin" 1 "$full_ent"
             fi
@@ -496,6 +533,7 @@ if [[ "$ACTION" == "status" ]]; then
         echo "State:        Installed (in-place)"
         echo "Install conf: $INSTALL_CONF"
         if [[ -f "$INSTALL_CONF" ]]; then
+            echo "  format:     $(read_conf_value "$INSTALL_CONF" install_format)"
             echo "  identity:   $(read_conf_value "$INSTALL_CONF" signing_identity)"
             echo "  config_dir: $(read_conf_value "$INSTALL_CONF" config_dir)"
         fi
@@ -551,6 +589,8 @@ if [[ "$ACTION" == "uninstall" ]]; then
         fi
         rm -rf "$OLD_APP" "$BACKUP_APP"
         xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
+        reset_tcc_permissions "$BUNDLE_ID"
+        rm -f "$SIGNING_STATE_FILE" "$USER_DATA_DIR/.drover-signing-id"
         echo "Uninstalled Drover and restored stock $APP_NAME."
         exit 0
     fi
@@ -587,6 +627,8 @@ if [[ "$ACTION" == "uninstall" ]]; then
     write_restore_entitlements
     resign_bundle_inside_out "$SOURCE_APP" "$EXEC_NAME" "$ENTITLEMENTS_RESTORE_FULL" "$ENTITLEMENTS_RESTORE_GPU"
     xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
+    reset_tcc_permissions "$BUNDLE_ID"
+    rm -f "$SIGNING_STATE_FILE" "$USER_DATA_DIR/.drover-signing-id"
 
     if ! codesign --verify --deep --strict "$SOURCE_APP" >/dev/null 2>&1; then
         echo "Warning: $SOURCE_APP was restored but failed deep code-signature verification." >&2
@@ -855,12 +897,14 @@ if [[ "$FORCE_REINSTALL" -eq 0 && "$ALREADY_INSTALLED" -eq 1 ]]; then
     cur_identity="$(read_conf_value "$INSTALL_CONF" signing_identity)"
     cur_config_dir="$(read_conf_value "$INSTALL_CONF" config_dir)"
     cur_profile_key="$(read_conf_value "$INSTALL_CONF" profile_key)"
+    cur_install_format="$(read_conf_value "$INSTALL_CONF" install_format)"
 
     if [[ "$SRC_SHIM_SHA" == "$rec_shim_sha" \
         && "$SRC_LAUNCHER_SHA" == "$rec_launcher_sha" \
         && "$cur_identity" == "$SIGNING_IDENTITY" \
         && "$cur_config_dir" == "$SUPPORT_DIR" \
-        && "$cur_profile_key" == "$CHANNEL_KEY" ]] \
+        && "$cur_profile_key" == "$CHANNEL_KEY" \
+        && "$cur_install_format" == "$INSTALL_FORMAT" ]] \
         && codesign --verify --deep --strict "$SOURCE_APP" >/dev/null 2>&1; then
         NEED_PATCH=0
     fi
@@ -879,6 +923,18 @@ else
         exit 1
     fi
 
+    WAS_STOCK=0
+    PREV_BUNDLE_IDENTITY=""
+    if [[ -f "$INSTALL_CONF" ]]; then
+        PREV_BUNDLE_IDENTITY="$(read_conf_value "$INSTALL_CONF" signing_identity)"
+    fi
+    PREV_RECORDED_IDENTITY=""
+    if [[ -f "$SIGNING_STATE_FILE" ]]; then
+        PREV_RECORDED_IDENTITY="$(tr -d '[:space:]' < "$SIGNING_STATE_FILE" 2>/dev/null || true)"
+    elif [[ -f "$USER_DATA_DIR/.drover-signing-id" ]]; then
+        PREV_RECORDED_IDENTITY="$(tr -d '[:space:]' < "$USER_DATA_DIR/.drover-signing-id" 2>/dev/null || true)"
+    fi
+
     if is_launcher_binary "$MAIN_EXEC"; then
         if [[ ! -x "$ORIG_EXEC" ]] || is_launcher_binary "$ORIG_EXEC"; then
             echo "Existing Drover install in $SOURCE_APP is incomplete ($ORIG_EXEC is missing or invalid)." >&2
@@ -886,6 +942,7 @@ else
             exit 1
         fi
     else
+        WAS_STOCK=1
         # Stage stock backup atomically so a failed copy never deletes an existing good backup
         echo "Saving stock backup to $BACKUP_APP..."
         BACKUP_STAGE="$BACKUP_APP.staging.$$"
@@ -921,12 +978,30 @@ else
     # Write drover-install.conf BEFORE signing so _CodeSignature/CodeResources seals cleanly.
     # Store pre-sign SHA-256 of bundled shim and launcher so fast-path detection works even
     # after codesign embeds the signing identity and entitlements into the installed copies.
-    printf 'profile_key=%s\nsigning_identity=%s\nconfig_dir=%s\nshim_sha256=%s\nlauncher_sha256=%s\n' \
-        "$CHANNEL_KEY" "$SIGNING_IDENTITY" "$SUPPORT_DIR" "$SRC_SHIM_SHA" "$SRC_LAUNCHER_SHA" > "$INSTALL_CONF"
+    printf 'install_format=%s\nprofile_key=%s\nsigning_identity=%s\nconfig_dir=%s\nshim_sha256=%s\nlauncher_sha256=%s\n' \
+        "$INSTALL_FORMAT" "$CHANNEL_KEY" "$SIGNING_IDENTITY" "$SUPPORT_DIR" "$SRC_SHIM_SHA" "$SRC_LAUNCHER_SHA" > "$INSTALL_CONF"
 
     resign_bundle_inside_out "$SOURCE_APP" "$EXEC_NAME" "$ENTITLEMENTS_FULL" "$ENTITLEMENTS_GPU"
     codesign --verify --deep --strict "$SOURCE_APP"
     xattr -dr com.apple.quarantine "$SOURCE_APP" 2>/dev/null || true
+
+    SHOULD_RESET_TCC=0
+    if [[ -n "$PREV_BUNDLE_IDENTITY" ]]; then
+        if [[ "$PREV_BUNDLE_IDENTITY" != "$SIGNING_IDENTITY" ]]; then
+            SHOULD_RESET_TCC=1
+        fi
+    elif [[ "$WAS_STOCK" -eq 1 ]]; then
+        if [[ "$SIGNING_IDENTITY" == "-" || "$PREV_RECORDED_IDENTITY" != "$SIGNING_IDENTITY" ]]; then
+            SHOULD_RESET_TCC=1
+        fi
+    elif [[ "$PREV_RECORDED_IDENTITY" != "$SIGNING_IDENTITY" ]]; then
+        SHOULD_RESET_TCC=1
+    fi
+    if [[ "$SHOULD_RESET_TCC" -eq 1 ]]; then
+        reset_tcc_permissions "$BUNDLE_ID"
+    fi
+    mkdir -p "$SIGNING_STATE_DIR"
+    printf '%s' "$SIGNING_IDENTITY" > "$SIGNING_STATE_FILE"
 
     resign_downloaded_binaries_in_userdata "$USER_DATA_DIR"
 

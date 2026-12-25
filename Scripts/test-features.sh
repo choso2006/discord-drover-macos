@@ -34,11 +34,24 @@ PACKET_PATH="$(cd "$(dirname "$PACKET_PATH")" && pwd)/$(basename "$PACKET_PATH")
 TEMP_ROOT="$(mktemp -d)"
 SERVER_PID=""
 TEST_INDEX=0
+TEMP_KEYCHAIN=""
+KEYCHAIN_MODIFIED=0
+ORIG_KEYCHAINS=()
 
 cleanup() {
     if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    if [[ "$KEYCHAIN_MODIFIED" -eq 1 ]]; then
+        if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
+            security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" 2>/dev/null || true
+        else
+            security list-keychains -d user -s 2>/dev/null || true
+        fi
+    fi
+    if [[ -n "$TEMP_KEYCHAIN" && -f "$TEMP_KEYCHAIN" ]]; then
+        security delete-keychain "$TEMP_KEYCHAIN" 2>/dev/null || true
     fi
     rm -rf "$TEMP_ROOT"
 }
@@ -609,7 +622,7 @@ cat > "$FAKE_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key>
     <string>FakeDiscord</string>
     <key>CFBundleIdentifier</key>
-    <string>com.drovertest.fakediscord</string>
+    <string>com.drover.test.FakeDiscord</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -664,8 +677,24 @@ if [[ ! -f "$FAKE_CONF" ]]; then
     exit 1
 fi
 
+if ! grep -Fq 'install_format=2' "$FAKE_CONF"; then
+    echo "::error title=Feature 3 verification failed::$FAKE_CONF missing install_format=2 after Run 1." >&2
+    cat "$FAKE_CONF" >&2
+    exit 1
+fi
+
 codesign --verify --deep --strict "$FAKE_APP"
-echo "  PASS: Run 1 patched FakeDiscord.app, preserved FakeDiscord_orig, installed libdrover.dylib, and passed codesign --verify --deep --strict."
+
+FAKE_APP_CS="$(codesign -dv "$FAKE_APP" 2>&1)"
+FAKE_ORIG_CS="$(codesign -dv "$FAKE_ORIG" 2>&1)"
+FAKE_APP_ID="$(printf '%s\n' "$FAKE_APP_CS" | awk -F= '$1 == "Identifier" && !found { print $2; found=1 }')"
+FAKE_ORIG_ID="$(printf '%s\n' "$FAKE_ORIG_CS" | awk -F= '$1 == "Identifier" && !found { print $2; found=1 }')"
+if [[ "$FAKE_APP_ID" != "com.drover.test.FakeDiscord" || "$FAKE_ORIG_ID" != "com.drover.test.FakeDiscord" ]]; then
+    echo "::error title=Feature 3 identifier mismatch::Expected both FakeDiscord.app and FakeDiscord_orig to have Identifier=com.drover.test.FakeDiscord (got app='$FAKE_APP_ID', orig='$FAKE_ORIG_ID')." >&2
+    exit 1
+fi
+
+echo "  PASS: Run 1 patched FakeDiscord.app (install_format=2), preserved FakeDiscord_orig, stamped Identifier=$FAKE_ORIG_ID on both, installed libdrover.dylib, and passed codesign --verify --deep --strict."
 
 ORIG_SHA_1="$(shasum -a 256 "$FAKE_ORIG" | awk '{print $1}')"
 ORIG_STAT_1="$(stat -f '%i:%m:%z' "$FAKE_ORIG")"
@@ -704,4 +733,122 @@ fi
 codesign --verify --deep --strict "$FAKE_APP"
 echo "  PASS: Run 2 exited 0 via fast no-op without modifying FakeDiscord_orig or FakeDiscord."
 
-echo "All Feature 2 (Connection Test) and Feature 3 (Auto-Repatch) E2E tests passed."
+# ==============================================================================
+# TCC Designated Requirement Parity Test (ephemeral self-signed certificate)
+# ==============================================================================
+echo "Testing TCC Designated Requirement parity with ephemeral self-signed certificate..."
+
+TEMP_KEYCHAIN="$TEMP_ROOT/drover-ci-tcc.keychain-db"
+KC_PASS="drover-ci-kc-$$-$(date +%s)"
+P12_PASS="drover-ci-p12-$$-$(date +%s)"
+OPENSSL_CNF="$TEMP_ROOT/tcc-codesign.cnf"
+CERT_KEY="$TEMP_ROOT/tcc-local.key"
+CERT_PEM="$TEMP_ROOT/tcc-local.crt"
+CERT_P12="$TEMP_ROOT/tcc-local.p12"
+
+cat > "$OPENSSL_CNF" <<'CNF'
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_codesign
+prompt = no
+
+[req_distinguished_name]
+CN = Discord Drover CI Ephemeral Signing
+O = Discord Drover
+
+[v3_codesign]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+subjectKeyIdentifier = hash
+CNF
+
+/usr/bin/openssl req \
+    -x509 \
+    -newkey rsa:2048 \
+    -nodes \
+    -sha256 \
+    -days 1 \
+    -keyout "$CERT_KEY" \
+    -out "$CERT_PEM" \
+    -config "$OPENSSL_CNF" \
+    -extensions v3_codesign 2>/dev/null
+
+/usr/bin/openssl pkcs12 \
+    -export \
+    -in "$CERT_PEM" \
+    -inkey "$CERT_KEY" \
+    -out "$CERT_P12" \
+    -name "Discord Drover CI Ephemeral Signing" \
+    -certpbe PBE-SHA1-3DES \
+    -keypbe PBE-SHA1-3DES \
+    -macalg sha1 \
+    -passout "pass:$P12_PASS"
+
+CERT_HASH="$(/usr/bin/openssl x509 -in "$CERT_PEM" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g' | tr '[:lower:]' '[:upper:]')"
+if [[ ! "$CERT_HASH" =~ ^[0-9A-F]{40}$ ]]; then
+    echo "::error title=TCC DR test setup failed::Could not extract 40-char SHA-1 fingerprint for ephemeral certificate (got '$CERT_HASH')." >&2
+    exit 1
+fi
+
+while IFS= read -r kc; do
+    kc="${kc#"${kc%%[![:space:]]*}"}"
+    kc="${kc%"${kc##*[![:space:]]}"}"
+    kc="${kc#\"}"
+    kc="${kc%\"}"
+    [[ -n "$kc" ]] && ORIG_KEYCHAINS+=("$kc")
+done < <(security list-keychains -d user 2>/dev/null || true)
+
+security create-keychain -p "$KC_PASS" "$TEMP_KEYCHAIN"
+security set-keychain-settings -lut 21600 "$TEMP_KEYCHAIN"
+security unlock-keychain -p "$KC_PASS" "$TEMP_KEYCHAIN"
+
+if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
+    security list-keychains -d user -s "$TEMP_KEYCHAIN" "${ORIG_KEYCHAINS[@]}"
+else
+    security list-keychains -d user -s "$TEMP_KEYCHAIN"
+fi
+KEYCHAIN_MODIFIED=1
+
+security import "$CERT_P12" \
+    -k "$TEMP_KEYCHAIN" \
+    -P "$P12_PASS" \
+    -T /usr/bin/codesign \
+    -T /usr/bin/security >/dev/null
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$TEMP_KEYCHAIN" >/dev/null
+
+# Sign patched FakeDiscord.app inside-out with ephemeral cert (matching SigningManager.resignApplicationInsideOut)
+codesign --force --keychain "$TEMP_KEYCHAIN" --sign "$CERT_HASH" --timestamp=none "$FAKE_SHIM"
+codesign --force --keychain "$TEMP_KEYCHAIN" --sign "$CERT_HASH" --timestamp=none --options runtime --identifier com.drover.test.FakeDiscord "$FAKE_ORIG"
+codesign --force --keychain "$TEMP_KEYCHAIN" --sign "$CERT_HASH" --timestamp=none --options runtime "$FAKE_APP"
+codesign --verify --deep --strict "$FAKE_APP"
+
+DR_RAW="$(codesign -d -r- "$FAKE_APP" 2>&1)"
+DR="$(printf '%s\n' "$DR_RAW" | awk '/^designated => / && !found { sub(/^designated => /, ""); print; found=1 }')"
+
+if [[ -z "$DR" ]]; then
+    echo "::error title=TCC DR test failed::Could not extract designated requirement from $FAKE_APP." >&2
+    printf '%s\n' "$DR_RAW" >&2
+    exit 1
+fi
+
+if [[ "$DR" != *'identifier "com.drover.test.FakeDiscord"'* ]]; then
+    echo "::error title=TCC DR test failed::Designated requirement does not contain identifier \"com.drover.test.FakeDiscord\": $DR" >&2
+    exit 1
+fi
+
+if [[ "$DR" == cdhash* ]]; then
+    echo "::error title=TCC DR test failed::Designated requirement unexpectedly starts with cdhash: $DR" >&2
+    exit 1
+fi
+
+if ! codesign --verify -R "=$DR" "$FAKE_ORIG"; then
+    echo "::error title=TCC DR parity failed::FakeDiscord_orig did not satisfy FakeDiscord.app designated requirement ($DR)." >&2
+    codesign -dv "$FAKE_APP" 2>&1 || true
+    codesign -dv "$FAKE_ORIG" 2>&1 || true
+    exit 1
+fi
+
+echo "  PASS: TCC Designated Requirement parity verified ($DR) — FakeDiscord_orig satisfies FakeDiscord.app DR."
+
+echo "All Feature 2 (Connection Test), Feature 3 (Auto-Repatch), and TCC Designated Requirement parity tests passed."

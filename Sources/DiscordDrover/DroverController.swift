@@ -99,6 +99,8 @@ final class DroverController: ObservableObject {
     }
     @Published var resolvedSigningSummary: String = ""
     @Published var needsSigningCertificate: Bool = false
+    @Published var hasValidSigningCertificate: Bool = false
+    @Published var isInstalledAdHoc: Bool = false
 
     @Published var installState: DroverInstallState = .notInstalled
     @Published var status: String = ""
@@ -181,6 +183,16 @@ final class DroverController: ObservableObject {
 
     var isMacOS26OrNewer: Bool {
         SigningManager.requiresCertificateByDefault()
+    }
+
+    private var hasAutomaticSigningCertificate: Bool {
+        let preferredKinds: Set<SigningIdentityKind> = [
+            .appleDevelopment,
+            .developerID,
+            .appleDistribution,
+            .localSelfSigned
+        ]
+        return signingIdentities.contains { preferredKinds.contains($0.kind) }
     }
 
     var primaryActionTitle: String {
@@ -384,28 +396,33 @@ final class DroverController: ObservableObject {
     func refreshSigningIdentities() {
         let discovered = SigningManager.discoverIdentities()
         signingIdentities = discovered
+        hasValidSigningCertificate = !discovered.isEmpty
         updateSigningSummary()
         refreshInstallAndProfileStatus()
     }
 
     func updateSigningSummary() {
+        hasValidSigningCertificate = !signingIdentities.isEmpty
         do {
             let resolution = try SigningManager.resolveIdentity(
                 preference: signingPreference,
                 availableIdentities: signingIdentities
             )
-            needsSigningCertificate = false
             switch signingPreference {
             case .automatic:
                 if resolution.isFallbackAdHoc {
-                    resolvedSigningSummary = "Automatic -> Ad-Hoc (macOS \(SigningManager.currentMacOSVersionString))"
+                    needsSigningCertificate = true
+                    resolvedSigningSummary = "Automatic -> Will create Local Signing Certificate on Install"
                 } else {
+                    needsSigningCertificate = false
                     resolvedSigningSummary = "Automatic -> \(resolution.identity.shortDisplayName)"
                 }
             case .specific:
+                needsSigningCertificate = false
                 resolvedSigningSummary = resolution.identity.shortDisplayName
             case .adHoc:
-                resolvedSigningSummary = "Ad-Hoc (-)"
+                needsSigningCertificate = false
+                resolvedSigningSummary = "Ad-Hoc (-) — Keybinds & Screen Sharing blocked"
             }
         } catch let error as DroverError {
             needsSigningCertificate = error.isSigningCertificateRequired
@@ -426,6 +443,7 @@ final class DroverController: ObservableObject {
 
         guard let app = selectedApplication else {
             installState = .notInstalled
+            isInstalledAdHoc = false
             hasSeparateProfile = false
             hasBackup = false
             return
@@ -445,6 +463,7 @@ final class DroverController: ObservableObject {
             expectedIdentity: resolvedIdentity,
             supportDirectory: supportDirectory
         )
+        isInstalledAdHoc = (installState.installedIdentity == "-")
         hasSeparateProfile = DroverRuntime.hasUserDataDirectory(for: app)
         hasBackup = DroverRuntime.hasBackup(for: app)
     }
@@ -477,8 +496,11 @@ final class DroverController: ObservableObject {
         }
         let bundledPacket = Bundle.main.url(forResource: "drover-packet", withExtension: "bin")
 
-        refreshInstallAndProfileStatus()
-        let needsFullPatch = forceReinstall || !installState.isInstalled || installState.needsReinstall
+        refreshSigningIdentities()
+        let needsAutoCreateCert =
+            signingPreference == .automatic &&
+            (!hasValidSigningCertificate || !hasAutomaticSigningCertificate)
+        let needsFullPatch = forceReinstall || !installState.isInstalled || installState.needsReinstall || needsAutoCreateCert
         let isDiscordCurrentlyRunning = hasAnyRunningProcess(for: application)
 
         if needsFullPatch && isDiscordCurrentlyRunning && !quitRunningIfNeeded {
@@ -498,6 +520,27 @@ final class DroverController: ObservableObject {
         statusKind = .neutral
 
         Task {
+            if needsAutoCreateCert {
+                busyMessage = "Creating local signing certificate for Keybinds & Screen Sharing..."
+                do {
+                    _ = try await Task.detached(priority: .userInitiated) {
+                        try SigningManager.createLocalSigningCertificate()
+                    }.value
+                    refreshSigningIdentities()
+                } catch {
+                    refreshSigningIdentities()
+                    refreshInstallAndProfileStatus()
+                    busy = false
+                    busyMessage = ""
+                    setStatus(
+                        "Could not create the local signing certificate: \(error.localizedDescription)\n\n" +
+                        "Click \(primaryActionTitle) to try again, or switch Code Signing to Ad-Hoc (-) in Advanced & Troubleshooting (note: ad-hoc signing breaks macOS Keybinds and Screen Sharing).",
+                        kind: .error
+                    )
+                    return
+                }
+            }
+
             if needsFullPatch && isDiscordCurrentlyRunning {
                 busyMessage = "Quitting \(application.name)..."
                 let terminated = await terminateRunningApplications(for: application)
@@ -822,6 +865,101 @@ final class DroverController: ObservableObject {
             busy = false
             busyMessage = ""
         }
+    }
+
+    func createCertificateAndReinstall() {
+        guard !busy else { return }
+
+        refreshSigningIdentities()
+        if hasAutomaticSigningCertificate {
+            if signingPreference != .automatic {
+                signingPreference = .automatic
+            }
+            installOrUpdate(forceReinstall: true)
+            return
+        }
+
+        busy = true
+        busyMessage = "Creating local signing certificate for Keybinds & Screen Sharing..."
+        status = ""
+        statusKind = .neutral
+
+        Task {
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try SigningManager.createLocalSigningCertificate()
+                }.value
+
+                refreshSigningIdentities()
+                if signingPreference != .automatic {
+                    signingPreference = .automatic
+                }
+                updateSigningSummary()
+                refreshInstallAndProfileStatus()
+
+                busy = false
+                busyMessage = ""
+
+                if selectedApplication != nil {
+                    installOrUpdate(forceReinstall: true)
+                } else {
+                    setStatus(
+                        "Created and trusted \"\(SigningManager.localCertificateName)\". Select a Discord app and click Install to continue.",
+                        kind: .success
+                    )
+                }
+            } catch {
+                refreshSigningIdentities()
+                refreshInstallAndProfileStatus()
+                busy = false
+                busyMessage = ""
+                setStatus(
+                    "Could not create the local signing certificate: \(error.localizedDescription)\n\n" +
+                    "You can try again, or switch Code Signing to Ad-Hoc (-) in Advanced & Troubleshooting (note: ad-hoc signing breaks macOS Keybinds and Screen Sharing).",
+                    kind: .error
+                )
+            }
+        }
+    }
+
+    // MARK: - macOS Permissions (Keybinds & Screen Sharing)
+
+    func resetSelectedAppPermissions() {
+        guard !busy else { return }
+        guard let app = selectedApplication else {
+            setStatus("Select a Discord application first.", kind: .error)
+            return
+        }
+        guard let bundleID = app.bundleIdentifier, !bundleID.isEmpty else {
+            setStatus("Could not determine the bundle identifier for \(app.name).", kind: .error)
+            return
+        }
+
+        busy = true
+        busyMessage = "Resetting macOS permissions for \(app.name)..."
+        status = ""
+        statusKind = .neutral
+
+        Task {
+            await Task.detached(priority: .userInitiated) {
+                SigningManager.resetTCCPermissions(bundleIdentifier: bundleID)
+            }.value
+
+            busy = false
+            busyMessage = ""
+            var message = "Reset macOS permissions for \(app.name). Quit and reopen \(app.name), then re-enable Input Monitoring, Accessibility, Screen & System Audio Recording, and Microphone when prompted."
+            if isInstalledAdHoc {
+                message += "\nNote: \(app.name) is currently ad-hoc signed — click \"Create Certificate & Reinstall\" above so macOS can remember Keybinds and Screen Sharing."
+            }
+            setStatus(message, kind: .success)
+        }
+    }
+
+    func openPrivacySettings(pane: String) {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     // MARK: - UDP Packet Management
@@ -1472,6 +1610,9 @@ enum DroverRuntime {
                     )
                 }
                 cleanupLegacyManagedIfSafe(canRemove: canRemoveLegacyManaged)
+                if SigningManager.readLastSigningIdentity(for: application.profileKey, in: supportDirectory) != resolution.identity.hash {
+                    SigningManager.writeLastSigningIdentity(resolution.identity.hash, for: application.profileKey, in: supportDirectory)
+                }
                 return InstallResult(
                     message: "Settings saved for \(application.name) (\(settings.mode.fullDisplayName)).",
                     warning: resolution.warning,
@@ -1500,6 +1641,11 @@ enum DroverRuntime {
             throw DroverError.message("The executable inside \(application.name) is missing.")
         }
 
+        let previousIdentity = SigningManager.readInstallConfig(in: application.url)["signing_identity"]
+        let previousRecordedIdentity = SigningManager.readLastSigningIdentity(
+            for: application.profileKey,
+            in: supportDirectory
+        )
         let targetIsStock = !SigningManager.isDroverLauncherBinary(targetExeURL)
         let backupURL = backupApplicationURL(for: application)
 
@@ -1617,7 +1763,23 @@ enum DroverRuntime {
             progress: progress
         )
 
-        // 8. Remove obsolete v1.x Managed/ folder if unused
+        // 8. Clear stale stock/ad-hoc TCC entries only when transitioning from stock Discord or a different certificate
+        if SigningManager.shouldResetTCCAfterPatch(
+            targetWasStock: targetIsStock,
+            previousBundleIdentity: previousIdentity,
+            previousRecordedIdentity: previousRecordedIdentity,
+            newIdentity: resolution.identity
+        ) {
+            progress("Resetting stale macOS permissions for \(application.name)...")
+            SigningManager.resetTCCPermissions(bundleIdentifier: application.bundleIdentifier)
+        }
+        SigningManager.writeLastSigningIdentity(
+            resolution.identity.hash,
+            for: application.profileKey,
+            in: supportDirectory
+        )
+
+        // 9. Remove obsolete v1.x Managed/ folder if unused
         cleanupLegacyManagedIfSafe(canRemove: canRemoveLegacyManaged)
 
         return InstallResult(
@@ -1679,6 +1841,7 @@ enum DroverRuntime {
         try fileManager.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
         let installConfURL = SigningManager.installConfigURL(in: bundleURL)
         let installConf = """
+        install_format=\(SigningManager.currentInstallFormat)
         profile_key=\(profileKey)
         signing_identity=\(identity.hash)
         config_dir=\(supportDirectory.path)
@@ -1772,6 +1935,11 @@ enum DroverRuntime {
 
                 // Remove backup only after original bundle is cleanly back in place.
                 try? fileManager.removeItem(at: backupURL)
+                SigningManager.resetTCCPermissions(bundleIdentifier: application.bundleIdentifier)
+                SigningManager.clearLastSigningIdentity(
+                    for: application.profileKey,
+                    in: supportDirectory
+                )
                 return "Uninstalled Drover from \(application.name) and restored the original unmodified Discord app."
             }
         }
@@ -1859,6 +2027,12 @@ enum DroverRuntime {
             progress("Requesting administrator permission to restore \(application.name)...")
             try swapBundleWithElevation(stagedBundle: staged, targetBundle: application.url)
         }
+
+        SigningManager.resetTCCPermissions(bundleIdentifier: application.bundleIdentifier)
+        SigningManager.clearLastSigningIdentity(
+            for: application.profileKey,
+            in: supportDirectory
+        )
 
         if resignSucceeded && SigningManager.verifyDeepStrictSignature(of: application.url) {
             return "Uninstalled Drover from \(application.name) and cleanly re-signed the restored app (stock backup was not present)."
