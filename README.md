@@ -46,7 +46,7 @@ If Xcode Command Line Tools are missing, macOS will prompt to install them (the 
 ## <img src="docs/headings/h2-usage.svg" alt="Usage">
 
 1. Open `Discord Drover` and select your Discord app (or click `Choose App...`).
-2. Leave Mode on `Direct` if you only need voice chat working; the default `drover-packet.bin` is bundled and enabled. For a proxy, switch to `HTTP` or `SOCKS5` and enter your host, port, and optional credentials.
+2. Leave Mode on `Direct` if you only need voice chat working; the default `drover-packet.bin` is bundled and enabled. For a proxy, switch to `HTTP` or `SOCKS5` and enter your host, port, and optional credentials. Click `Test Connection` (`Cmd+T`) to verify TCP / proxy reachability (including proxy auth) and the Voice UDP prelude before installing.
 3. Click `Install` (if Discord is open, click `Quit Discord & Install`).
 4. Close `Discord Drover` and open `Discord` normally (or click `Open Discord`).
 
@@ -106,7 +106,7 @@ Check `System Settings -> Privacy & Security -> Microphone`, make sure `Discord`
 Open `Advanced & Troubleshooting -> UDP Voice Packet` in Discord Drover. Use `Import .bin...` to test a different `drover-packet.bin` (re-read on every new voice connection, no restart required), toggle the packet file off to test `0x00`/`0x01` only, or click `Restore Built-in` to revert.
 
 ### <img src="docs/headings/h3-discord-update.svg" alt="Drover stopped working after a Discord update">
-Full Discord desktop updates replace the app bundle with a stock copy. Open `Discord Drover` (it will show `Not Installed`) and click `Install` again.
+Full Discord desktop updates replace the app bundle with a stock copy. Open `Discord Drover` (it will show `Not Installed`) and click `Install` again, or turn on `Auto-repatch after Discord updates (LaunchAgent)` under `Advanced & Troubleshooting -> Automatic Updates` (requires `Discord Drover.app` to be copied out of the DMG into `/Applications` or `~/Applications`). The LaunchAgent uses macOS `WatchPaths` (zero CPU while idle), never quits an open Discord session, and is automatically removed when you click `Uninstall`.
 
 ### <img src="docs/headings/h3-logs-files.svg" alt="Logs, files, and diagnostics">
 Under `Advanced & Troubleshooting`, you can click `Open Support Folder`, `Open Debug Log` (`Cmd+Shift+L`), or `Copy Diagnostics` (proxy passwords are redacted). Debug logging is off by default; when turned on, `drover-launcher` writes shim logs to `drover-shim.log` even when Discord is launched from the Dock or Finder.
@@ -119,6 +119,7 @@ All Drover data lives in `~/Library/Application Support/Discord Drover/`:
 | `drover-prefs.conf` | Packet toggle and debug setting |
 | `drover-packet.bin` | Active UDP prelude packet |
 | `drover-shim.log` | Shim debug log (only created when debug logging is enabled) |
+| `auto-repatch.log` | Auto-repatch LaunchAgent log (rotated at 256 KB) |
 | `Backups/` | APFS backups of stock Discord bundles used by Uninstall |
 | `UserData/` | Per-channel Discord profiles |
 

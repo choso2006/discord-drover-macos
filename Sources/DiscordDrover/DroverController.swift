@@ -29,12 +29,42 @@ final class DroverController: ObservableObject {
         }
     }
 
-    @Published var mode: ProxyMode = .direct
-    @Published var host: String = ""
-    @Published var port: String = ""
-    @Published var authentication: Bool = false
-    @Published var login: String = ""
-    @Published var password: String = ""
+    @Published var mode: ProxyMode = .direct {
+        didSet {
+            guard !isInitializing, mode != oldValue else { return }
+            clearConnectionTestReport()
+        }
+    }
+    @Published var host: String = "" {
+        didSet {
+            guard !isInitializing, host != oldValue else { return }
+            clearConnectionTestReport()
+        }
+    }
+    @Published var port: String = "" {
+        didSet {
+            guard !isInitializing, port != oldValue else { return }
+            clearConnectionTestReport()
+        }
+    }
+    @Published var authentication: Bool = false {
+        didSet {
+            guard !isInitializing, authentication != oldValue else { return }
+            clearConnectionTestReport()
+        }
+    }
+    @Published var login: String = "" {
+        didSet {
+            guard !isInitializing, login != oldValue else { return }
+            clearConnectionTestReport()
+        }
+    }
+    @Published var password: String = "" {
+        didSet {
+            guard !isInitializing, password != oldValue else { return }
+            clearConnectionTestReport()
+        }
+    }
 
     @Published var packetEnabled: Bool = true {
         didSet {
@@ -45,6 +75,7 @@ final class DroverController: ObservableObject {
             }
             updatePacketStatus()
             persistPrefsConfIfInstalled()
+            clearConnectionTestReport()
         }
     }
     @Published var packetStatus: PacketStatus = .missing
@@ -77,6 +108,12 @@ final class DroverController: ObservableObject {
     @Published var pendingRunningAction: PendingDiscordAction? = nil
     @Published var runningDiscordName: String = ""
 
+    @Published var testingConnection: Bool = false
+    @Published var connectionTestReport: ConnectionTestReport? = nil
+
+    @Published var autoRepatchEnabled: Bool = false
+    @Published var autoRepatchSummary: String = ""
+
     @Published var hasSeparateProfile: Bool = false
     @Published var hasBackup: Bool = false
     @Published var hasDebugLog: Bool = false
@@ -85,6 +122,7 @@ final class DroverController: ObservableObject {
     private let defaults = UserDefaults.standard
     private let supportDirectory = DroverRuntime.supportDirectory
     private var isInitializing = true
+    private var connectionTestGeneration: UInt64 = 0
 
     private enum DefaultsKey {
         static let selectedAppPath = "drover.selectedAppPath"
@@ -384,6 +422,7 @@ final class DroverController: ObservableObject {
 
     func refreshInstallAndProfileStatus() {
         hasDebugLog = DroverRuntime.hasDebugLog
+        refreshAutoRepatchStatus()
 
         guard let app = selectedApplication else {
             installState = .notInstalled
@@ -584,12 +623,21 @@ final class DroverController: ObservableObject {
             }
 
             do {
-                let message = try await Task.detached(priority: .userInitiated) {
-                    try DroverRuntime.uninstall(application: application, progress: updateProgress)
+                let (message, disabledAutoRepatch) = try await Task.detached(priority: .userInitiated) {
+                    let uninstallMessage = try DroverRuntime.uninstall(application: application, progress: updateProgress)
+                    var didDisableAgent = false
+                    if AutoRepatchManager.currentStatus(for: nil).watchedAppPath == application.path {
+                        try? AutoRepatchManager.disable()
+                        didDisableAgent = true
+                    }
+                    return (uninstallMessage, didDisableAgent)
                 }.value
 
                 refreshInstallAndProfileStatus()
-                setStatus(message, kind: .success)
+                let finalMessage = disabledAutoRepatch
+                    ? "\(message) Auto-Repatch was also disabled."
+                    : message
+                setStatus(finalMessage, kind: .success)
             } catch {
                 refreshInstallAndProfileStatus()
                 setStatus(error.localizedDescription, kind: .error)
@@ -633,6 +681,110 @@ final class DroverController: ObservableObject {
                 } else {
                     self?.setStatus("Opened \(app.name). You can close Discord Drover now.", kind: .success)
                 }
+            }
+        }
+    }
+
+    // MARK: - Connection Self-Test
+
+    func testConnection() {
+        guard !busy, !testingConnection else { return }
+
+        let settings: LaunchSettings
+        do {
+            settings = try validatedSettings()
+        } catch {
+            clearConnectionTestReport()
+            let message = error.localizedDescription
+            connectionTestReport = ConnectionTestReport(
+                overallKind: .error,
+                summary: message,
+                steps: [
+                    ConnectionTestStep(name: "Configuration", kind: .error, detail: message)
+                ]
+            )
+            return
+        }
+
+        if settings.packetEnabled {
+            seedDefaultPacketIfNeeded()
+            updatePacketStatus()
+        }
+
+        clearConnectionTestReport()
+        let generation = connectionTestGeneration
+        let packetURL = DroverRuntime.packetFileURL
+        testingConnection = true
+
+        Task {
+            let report = await Task.detached(priority: .userInitiated) {
+                ConnectionTester.run(settings: settings, packetFileURL: packetURL)
+            }.value
+
+            if self.connectionTestGeneration == generation {
+                self.connectionTestReport = report
+            }
+            self.testingConnection = false
+        }
+    }
+
+    func dismissConnectionTestReport() {
+        clearConnectionTestReport()
+    }
+
+    // MARK: - Auto-Repatch LaunchAgent
+
+    func setAutoRepatchEnabled(_ enabled: Bool) {
+        guard !busy else { return }
+
+        if enabled {
+            guard let application = selectedApplication else {
+                refreshAutoRepatchStatus()
+                setStatus("Select a Discord application first.", kind: .error)
+                return
+            }
+
+            busy = true
+            busyMessage = "Enabling Auto-Repatch for \(application.name)..."
+            status = ""
+            statusKind = .neutral
+
+            Task {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try AutoRepatchManager.enable(for: application)
+                    }.value
+                    refreshAutoRepatchStatus()
+                    setStatus(
+                        "Auto-Repatch enabled for \(application.name). Drover will re-patch automatically after Discord updates.",
+                        kind: .success
+                    )
+                } catch {
+                    refreshAutoRepatchStatus()
+                    setStatus(error.localizedDescription, kind: .error)
+                }
+                busy = false
+                busyMessage = ""
+            }
+        } else {
+            busy = true
+            busyMessage = "Disabling Auto-Repatch..."
+            status = ""
+            statusKind = .neutral
+
+            Task {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try AutoRepatchManager.disable()
+                    }.value
+                    refreshAutoRepatchStatus()
+                    setStatus("Auto-Repatch disabled and LaunchAgent removed.", kind: .neutral)
+                } catch {
+                    refreshAutoRepatchStatus()
+                    setStatus(error.localizedDescription, kind: .error)
+                }
+                busy = false
+                busyMessage = ""
             }
         }
     }
@@ -698,6 +850,7 @@ final class DroverController: ObservableObject {
             packetEnabled = true
             updatePacketStatus()
             persistPrefsConfIfInstalled()
+            clearConnectionTestReport()
             setStatus("Imported custom UDP packet (\(data.count) bytes). It is read live on every new voice connection.", kind: .success)
         } catch {
             setStatus("Could not import the packet file: \(error.localizedDescription)", kind: .error)
@@ -719,6 +872,7 @@ final class DroverController: ObservableObject {
             packetEnabled = true
             updatePacketStatus()
             persistPrefsConfIfInstalled()
+            clearConnectionTestReport()
             setStatus("Restored the built-in UDP voice packet.", kind: .success)
         } catch {
             setStatus("Could not restore the built-in packet: \(error.localizedDescription)", kind: .error)
@@ -730,6 +884,7 @@ final class DroverController: ObservableObject {
         packetEnabled = false
         updatePacketStatus()
         persistPrefsConfIfInstalled()
+        clearConnectionTestReport()
         setStatus("Disabled and removed the UDP packet file.", kind: .neutral)
     }
 
@@ -791,6 +946,15 @@ final class DroverController: ObservableObject {
             ? "None"
             : signingIdentities.map { "  - [\($0.kind.categoryLabel)] \($0.name) (\($0.hash.prefix(8))...)" }.joined(separator: "\n")
 
+        let repatchStatus = AutoRepatchManager.currentStatus(for: selectedApplication)
+        let autoRepatchDiagnostic: String
+        if let watchedPath = repatchStatus.watchedAppPath {
+            let stateLabel = repatchStatus.isEnabled ? "enabled" : "enabled (other app)"
+            autoRepatchDiagnostic = "\(stateLabel) [watched=\(watchedPath)] — \(repatchStatus.summary)"
+        } else {
+            autoRepatchDiagnostic = "disabled"
+        }
+
         let debugLogTail = DroverRuntime.readDebugLogTail() ?? "(no debug log yet)"
 
         let report = """
@@ -805,6 +969,7 @@ final class DroverController: ObservableObject {
         Separate Profile Present: \(hasSeparateProfile)
         Mode: \(proxySummary)
         UDP Packet: \(packetStatus.summaryText)
+        Auto-repatch: \(autoRepatchDiagnostic)
         Debug Logging: \(debugLogging)
         Debug Log Present: \(hasDebugLog)
         Signing Preference: \(signingPreference.storageValue)
@@ -1046,6 +1211,17 @@ final class DroverController: ObservableObject {
         } else {
             packetStatus = .customActive(byteCount: data.count)
         }
+    }
+
+    private func refreshAutoRepatchStatus() {
+        let repatchStatus = AutoRepatchManager.currentStatus(for: selectedApplication)
+        autoRepatchEnabled = repatchStatus.isEnabled
+        autoRepatchSummary = repatchStatus.summary
+    }
+
+    private func clearConnectionTestReport() {
+        connectionTestGeneration &+= 1
+        connectionTestReport = nil
     }
 
     private func setStatus(_ message: String, kind: StatusKind) {

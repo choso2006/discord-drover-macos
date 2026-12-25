@@ -43,7 +43,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, plistlib, sys
           bad = []
-          for pattern in ("Scripts/*.sh", "*.command", ".github/workflows/*.yml", "App/*.plist"):
+          for pattern in ("Scripts/*.sh", "Sources/DiscordDrover/*.swift", "*.command", ".github/workflows/*.yml", "App/*.plist"):
               for p in pathlib.Path(".").glob(pattern):
                   if b"\r\n" in p.read_bytes():
                       bad.append(str(p))
@@ -66,6 +66,14 @@ jobs:
           UNIVERSAL: "1"
           CONFIGURATION: release
         run: bash Scripts/build-app.sh
+
+      - name: Run Feature 2 (Connection Test) & Feature 3 (Auto-Repatch) E2E tests
+        run: |
+          bash Scripts/test-features.sh \
+            "build/Discord Drover.app/Contents/MacOS/DiscordDrover" \
+            "build/Discord Drover.app/Contents/Resources/libdrover.dylib" \
+            "build/Discord Drover.app/Contents/Resources/drover-launcher" \
+            "build/Discord Drover.app/Contents/Resources/drover-packet.bin"
 
       - name: Verify universal arm64 + x86_64 binaries
         run: |

@@ -8,7 +8,6 @@ final class DroverAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
 struct DiscordDroverApp: App {
     @NSApplicationDelegateAdaptor(DroverAppDelegate.self) private var appDelegate
     @StateObject private var controller = DroverController()
@@ -26,6 +25,12 @@ struct DiscordDroverApp: App {
                 }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(controller.busy)
+
+                Button("Test Connection") {
+                    controller.testConnection()
+                }
+                .keyboardShortcut("t", modifiers: .command)
+                .disabled(controller.busy || controller.testingConnection)
 
                 Button("Open Debug Log") {
                     controller.openDebugLog()

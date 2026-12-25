@@ -246,7 +246,7 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .disabled(controller.busy)
+                .disabled(controller.busy || controller.testingConnection)
             }
 
             if controller.mode == .direct {
@@ -265,7 +265,7 @@ struct ContentView: View {
                             .frame(width: 110, alignment: .leading)
                         TextField("127.0.0.1 or [::1]", text: $controller.host)
                             .textFieldStyle(.roundedBorder)
-                            .disabled(controller.busy)
+                            .disabled(controller.busy || controller.testingConnection)
                     }
 
                     HStack(spacing: 10) {
@@ -274,7 +274,7 @@ struct ContentView: View {
                         TextField(controller.mode == .socks5 ? "1080" : "8080", text: $controller.port)
                             .textFieldStyle(.roundedBorder)
                             .frame(maxWidth: 140)
-                            .disabled(controller.busy)
+                            .disabled(controller.busy || controller.testingConnection)
                         Spacer()
                     }
 
@@ -282,7 +282,7 @@ struct ContentView: View {
                         Spacer()
                             .frame(width: 110)
                         Toggle("Proxy requires username & password", isOn: $controller.authentication)
-                            .disabled(controller.busy)
+                            .disabled(controller.busy || controller.testingConnection)
                     }
 
                     if controller.authentication {
@@ -291,7 +291,7 @@ struct ContentView: View {
                                 .frame(width: 110, alignment: .leading)
                             TextField("Username", text: $controller.login)
                                 .textFieldStyle(.roundedBorder)
-                                .disabled(controller.busy)
+                                .disabled(controller.busy || controller.testingConnection)
                         }
 
                         HStack(spacing: 10) {
@@ -299,7 +299,7 @@ struct ContentView: View {
                                 .frame(width: 110, alignment: .leading)
                             SecureField("Password", text: $controller.password)
                                 .textFieldStyle(.roundedBorder)
-                                .disabled(controller.busy)
+                                .disabled(controller.busy || controller.testingConnection)
                         }
                     }
 
@@ -312,6 +312,36 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            Divider()
+
+            HStack(alignment: .center, spacing: 10) {
+                if controller.testingConnection {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Testing connection...")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Verify TCP / proxy connectivity and Voice UDP prelude.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Button("Test Connection") {
+                    controller.testConnection()
+                }
+                .controlSize(.small)
+                .help("Test TCP / proxy reachability and Voice UDP prelude (Cmd+T)")
+                .disabled(controller.busy || controller.testingConnection)
+            }
+
+            if let report = controller.connectionTestReport {
+                connectionTestReportView(report)
             }
         }
         .padding(16)
@@ -338,6 +368,81 @@ struct ContentView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
             .foregroundStyle(color)
+    }
+
+    private func statusColor(for kind: StatusKind) -> Color {
+        switch kind {
+        case .neutral: return .secondary
+        case .success: return .green
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+
+    private func connectionTestStatusLabel(for kind: StatusKind) -> String {
+        switch kind {
+        case .neutral: return "Info"
+        case .success: return "Passed"
+        case .warning: return "Warning"
+        case .error: return "Failed"
+        }
+    }
+
+    private func connectionTestReportView(_ report: ConnectionTestReport) -> some View {
+        let overallColor = statusColor(for: report.overallKind)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                badgeView(
+                    text: connectionTestStatusLabel(for: report.overallKind),
+                    color: overallColor
+                )
+
+                Text(report.summary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(report.overallKind == .error ? Color.red : Color.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 6)
+
+                Button("Dismiss") {
+                    controller.dismissConnectionTestReport()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(report.steps) { step in
+                    let stepColor = statusColor(for: step.kind)
+                    HStack(alignment: .top, spacing: 7) {
+                        Circle()
+                            .fill(stepColor)
+                            .frame(width: 6, height: 6)
+                            .padding(.top, 4)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(step.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(step.kind == .error ? Color.red : Color.primary)
+                            Text(step.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(overallColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(overallColor.opacity(0.25), lineWidth: 1)
+        )
     }
 
     // MARK: - Contextual Banners
@@ -549,6 +654,33 @@ struct ContentView: View {
                             .disabled(controller.busy)
                         }
                     }
+                }
+
+                Divider()
+
+                // Automatic Updates (LaunchAgent Auto-Repatch)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Automatic Updates")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(aeroGreenGradient)
+
+                    Toggle(
+                        "Auto-repatch after Discord updates (LaunchAgent)",
+                        isOn: Binding(
+                            get: { controller.autoRepatchEnabled },
+                            set: { controller.setAutoRepatchEnabled($0) }
+                        )
+                    )
+                    .disabled(controller.busy || (controller.selectedApplication == nil && !controller.autoRepatchEnabled))
+
+                    Text(
+                        controller.autoRepatchSummary.isEmpty
+                            ? "Uses macOS WatchPaths — zero CPU while idle."
+                            : controller.autoRepatchSummary
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider()
